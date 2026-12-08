@@ -1,0 +1,1046 @@
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const USERSCRIPT_PATH = path.resolve(__dirname, '../userscript/sub-stream-imported-sync.user.js');
+const USERSCRIPT_SOURCE = fs.readFileSync(USERSCRIPT_PATH, 'utf8');
+
+function test(name, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => console.log(`ok - ${name}`))
+    .catch((error) => {
+      console.error(`not ok - ${name}`);
+      console.error(error);
+      process.exitCode = 1;
+    });
+}
+
+// Lightweight DOM & browser environment mock for Node vm tests
+function createMockElement(tagName, doc) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const styles = new Map();
+  const children = [];
+
+  let textVal = '';
+  const el = {
+    tagName: String(tagName || 'div').toUpperCase(),
+    id: '',
+    className: '',
+    get textContent() { return textVal; },
+    set textContent(v) {
+      textVal = String(v == null ? '' : v);
+      children.length = 0;
+    },
+    innerHTML: '',
+    hidden: false,
+    disabled: false,
+    value: '',
+    title: '',
+    dataset: {},
+    parentNode: null,
+    isConnected: false,
+    shadowRoot: null,
+    children,
+    style: new Proxy({}, {
+      get(_target, prop) {
+        if (prop === 'setProperty') return (k, v) => styles.set(k, String(v));
+        if (prop === 'getPropertyValue') return (k) => styles.get(k) || '';
+        return styles.get(String(prop)) || '';
+      },
+      set(_target, prop, val) {
+        styles.set(String(prop), String(val));
+        return true;
+      },
+    }),
+    classList: {
+      add(...names) { names.forEach((n) => classes.add(n)); },
+      remove(...names) { names.forEach((n) => classes.delete(n)); },
+      toggle(name, force) {
+        const next = force === undefined ? !classes.has(name) : Boolean(force);
+        if (next) classes.add(name);
+        else classes.delete(name);
+        return next;
+      },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode.removeChild) {
+        child.parentNode.removeChild(child);
+      }
+      child.parentNode = el;
+      child.isConnected = true;
+      children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode && child.parentNode.removeChild) {
+        child.parentNode.removeChild(child);
+      }
+      child.parentNode = el;
+      child.isConnected = true;
+      const idx = ref ? children.indexOf(ref) : -1;
+      if (idx === -1) children.push(child);
+      else children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx !== -1) children.splice(idx, 1);
+      child.parentNode = null;
+      child.isConnected = false;
+      return child;
+    },
+    remove() {
+      if (el.parentNode && el.parentNode.removeChild) {
+        el.parentNode.removeChild(el);
+      }
+      el.isConnected = false;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      const list = listeners.get(event.type) || [];
+      list.forEach((fn) => fn(event));
+    },
+    getBoundingClientRect() {
+      return el._rect || { width: 0, height: 0, left: 0, top: 0 };
+    },
+    attachShadow() {
+      const shadow = createMockShadowRoot(doc);
+      el.shadowRoot = shadow;
+      return shadow;
+    },
+    querySelector(sel) {
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        const search = (node) => {
+          for (const c of node.children || []) {
+            if (c.classList && c.classList.contains(cls)) return c;
+            const nested = search(c);
+            if (nested) return nested;
+          }
+          return null;
+        };
+        return search(el);
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'button, [role="button"]') {
+        const out = [];
+        const walk = (node) => {
+          for (const c of node.children || []) {
+            if (c.tagName === 'BUTTON' || c.getAttribute('role') === 'button') out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      }
+      return [];
+    },
+  };
+  return el;
+}
+
+function createMockShadowRoot() {
+  const children = [];
+  return {
+    children,
+    activeElement: null,
+    get innerHTML() { return ''; },
+    set innerHTML(_v) {
+      throw new TypeError("Failed to set the 'innerHTML' property on 'ShadowRoot': This document requires 'TrustedHTML' assignment.");
+    },
+    appendChild(child) {
+      child.parentNode = this;
+      child.isConnected = true;
+      children.push(child);
+      return child;
+    },
+  };
+}
+
+function createMockVideo({ width = 1280, height = 720, paused = false, currentTime = 0, duration = 120 } = {}) {
+  const tracks = [];
+  const video = createMockElement('video');
+  video.isConnected = true;
+  video.paused = paused;
+  video.ended = false;
+  video.readyState = 4;
+  video.currentTime = currentTime;
+  video.duration = duration;
+  video._rect = { width, height, left: 0, top: 0 };
+  video._tracks = tracks;
+  video.addTextTrack = (kind, label, lang) => {
+    const cues = [];
+    const track = {
+      kind,
+      label,
+      lang,
+      mode: 'showing',
+      cues,
+      addCue(cue) { cues.push(cue); },
+      removeCue(cue) {
+        const idx = cues.indexOf(cue);
+        if (idx !== -1) cues.splice(idx, 1);
+      },
+    };
+    tracks.push(track);
+    return track;
+  };
+  return video;
+}
+
+function loadFrameSandbox({ isTop = true, simulateProxyMismatch = false, videos = [], iframes = [], gmStore = {}, gmXhrHandler = null, title = '', pathname = '/', topWindow = null, origin = 'https://example.com' } = {}) {
+  const windowListeners = new Map();
+  const docListeners = new Map();
+  const registeredMenu = [];
+  const docEl = createMockElement('html');
+  docEl.isConnected = true;
+  const headEl = createMockElement('head');
+  headEl.isConnected = true;
+
+  const doc = {
+    title,
+    documentElement: docEl,
+    head: headEl,
+    body: docEl,
+    fullscreenElement: null,
+    webkitFullscreenElement: null,
+    createElement(tag) { return createMockElement(tag, doc); },
+    createElementNS(_ns, tag) { return createMockElement(tag, doc); },
+    createTextNode(text) { return { nodeType: 3, textContent: String(text || '') }; },
+    getElementById(id) {
+      const search = (node) => {
+        if (node.id === id) return node;
+        for (const c of node.children || []) {
+          const found = search(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      return search(docEl) || search(headEl);
+    },
+    querySelector() { return null; },
+    querySelectorAll(sel) {
+      if (sel === 'video') return videos;
+      if (sel === 'iframe') return iframes;
+      if (sel.startsWith('#')) {
+        const found = doc.getElementById(sel.slice(1));
+        return found ? [found] : [];
+      }
+      return [];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatchEvent(event) {
+      (docListeners.get(event.type) || []).forEach((fn) => fn(event));
+    },
+  };
+
+  class MockVTTCue {
+    constructor(startTime, endTime, text) {
+      this.startTime = startTime;
+      this.endTime = endTime;
+      this.text = text;
+      this.snapToLines = true;
+      this.line = 'auto';
+      this.position = 50;
+      this.size = 100;
+      this.align = 'center';
+    }
+  }
+
+  let hookedApi = null;
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    location: { origin, pathname, search: '' },
+    VTTCue: MockVTTCue,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    postMessage(data, _origin) {
+      // Simulate delivering message to THIS window
+      const evt = { data, source: win._lastSender || null };
+      (windowListeners.get('message') || []).forEach((fn) => fn(evt));
+    },
+    _receiveMessage(data, source) {
+      const evt = { data, source };
+      (windowListeners.get('message') || []).forEach((fn) => fn(evt));
+    },
+  };
+  win.self = win;
+  win.top = isTop ? (simulateProxyMismatch ? {} : win) : topWindow;
+  const rawWin = isTop ? { self: null, top: null } : { self: {}, top: topWindow };
+  if (isTop) {
+    rawWin.self = rawWin;
+    rawWin.top = rawWin;
+  }
+
+  const sandbox = {
+    window: win,
+    unsafeWindow: rawWin,
+    self: win,
+    document: doc,
+    location: win.location,
+    TextDecoder,
+    Uint8Array,
+    URL,
+    console,
+    Math,
+    Date,
+    Set,
+    Map,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Object,
+    Error,
+    JSON,
+    RegExp,
+    setTimeout: (fn) => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    GM_getValue: (k, def) => (Object.prototype.hasOwnProperty.call(gmStore, k) ? gmStore[k] : def),
+    GM_setValue: (k, v) => { gmStore[k] = v; },
+    GM_registerMenuCommand: (label, fn) => { registeredMenu.push({ label, fn }); },
+    GM_xmlhttpRequest: gmXhrHandler
+      ? (opts) => {
+        Promise.resolve().then(() => gmXhrHandler(opts));
+      }
+      : undefined,
+    __SUB_STREAM_USERSCRIPT_TEST_HOOK__: (api) => { hookedApi = api; },
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(USERSCRIPT_SOURCE, sandbox);
+  assert.ok(hookedApi, 'Userscript test hook did not execute');
+
+  return { api: hookedApi, win, doc, gmStore, registeredMenu };
+}
+
+(async function runAll() {
+  await test('userscript header has required Tampermonkey metadata and omits @noframes/@require', () => {
+    const headerMatch = USERSCRIPT_SOURCE.match(/\/\/ ==UserScript==[\s\S]*?\/\/ ==\/UserScript==/);
+    assert.ok(headerMatch, 'Missing UserScript metadata block');
+    const header = headerMatch[0];
+    assert.ok(header.includes('@match        http://*/*'));
+    assert.ok(header.includes('@match        https://*/*'));
+    assert.ok(header.includes('@grant        GM_getValue'));
+    assert.ok(header.includes('@grant        GM_setValue'));
+    assert.ok(header.includes('@grant        GM_registerMenuCommand'));
+    assert.ok(header.includes('@grant        GM_xmlhttpRequest'));
+    assert.ok(header.includes('@connect      www.subtitlecat.com'));
+    assert.ok(header.includes('@connect      subtitlecat.com'));
+    assert.ok(!header.includes('@noframes'), 'Must NOT contain @noframes so cross-origin iframes work');
+    assert.ok(!header.includes('@require'), 'Must be self-contained with no @require');
+  });
+
+  await test('SRT parsing strips BOM, HTML tags, ASS override tags, and sorts cues', () => {
+    const { api } = loadFrameSandbox({ isTop: true });
+    const srt = '\uFEFF2\r\n00:00:05,000 --> 00:00:07,500\r\n{\\an8}<i>Second line</i>\r\n\r\n1\r\n00:00:01,200 --> 00:00:03,400\r\n<font color="#fff">Hello &amp; welcome</font>\r\nworld';
+    const cues = api.parseSrt(srt);
+    assert.strictEqual(cues.length, 2);
+    assert.strictEqual(cues[0].id, '1');
+    assert.strictEqual(cues[0].startMs, 1200);
+    assert.strictEqual(cues[0].endMs, 3400);
+    assert.strictEqual(cues[0].text, 'Hello & welcome\nworld');
+    assert.strictEqual(cues[1].id, '2');
+    assert.strictEqual(cues[1].text, 'Second line');
+  });
+
+  await test('VTT parsing skips NOTE/STYLE blocks and supports short MM:SS.mmm timestamps', () => {
+    const { api } = loadFrameSandbox({ isTop: true });
+    const vtt = `WEBVTT
+
+NOTE
+This comment should be skipped
+
+STYLE
+::cue { color: yellow; }
+
+intro
+00:01.500 --> 00:03.250 align:center line:80%
+First <b>cue</b>
+
+00:00:04.000 --> 00:00:06.000
+Second cue`;
+    const cues = api.parseVtt(vtt);
+    assert.strictEqual(cues.length, 2);
+    assert.strictEqual(cues[0].id, 'intro');
+    assert.strictEqual(cues[0].startMs, 1500);
+    assert.strictEqual(cues[0].endMs, 3250);
+    assert.strictEqual(cues[0].text, 'First cue');
+    assert.strictEqual(cues[1].startMs, 4000);
+    assert.strictEqual(cues[1].endMs, 6000);
+  });
+
+  await test('content sniffing parses SRT/VTT even when Android strips file extension', () => {
+    const { api } = loadFrameSandbox({ isTop: true });
+    const cues = api.parseSubtitleContent('document.txt', '1\n00:00:01,000 --> 00:00:02,000\nSniffed ok');
+    assert.strictEqual(cues.length, 1);
+    assert.strictEqual(cues[0].text, 'Sniffed ok');
+  });
+
+  await test('decodeSubtitleBuffer falls back to windows-1252 when non-UTF-8 bytes appear', () => {
+    const { api } = loadFrameSandbox({ isTop: true });
+    // "café" in windows-1252: 0x63 0x61 0x66 0xE9
+    const bytes = new Uint8Array([0x63, 0x61, 0x66, 0xe9]);
+    const decoded = api.decodeSubtitleBuffer(bytes);
+    assert.strictEqual(decoded, 'café');
+  });
+
+  await test('active cue lookup uses intuitive delay polarity (Earlier = negative, Later = positive) and joins overlapping cues', () => {
+    const { api } = loadFrameSandbox({ isTop: true });
+    const cues = [
+      { id: '1', startMs: 5000, endMs: 7000, text: 'Speaker A' },
+      { id: '2', startMs: 6000, endMs: 8000, text: 'Speaker B' },
+    ];
+
+    // No delay: at 4.5s nothing shows; at 5.0s Speaker A; at 6.5s both
+    assert.strictEqual(api.getActiveSubtitle(cues, 4500, 0), null);
+    assert.strictEqual(api.getActiveSubtitle(cues, 5000, 0).text, 'Speaker A');
+    assert.strictEqual(api.getActiveSubtitle(cues, 6500, 0).text, 'Speaker A\nSpeaker B');
+
+    // Earlier (-500ms): cue at 5.0s now appears at 4.5s video time
+    assert.strictEqual(api.getActiveSubtitle(cues, 4500, -500).text, 'Speaker A');
+
+    // Later (+500ms): cue at 5.0s does NOT appear at 5.0s yet, appears at 5.5s
+    assert.strictEqual(api.getActiveSubtitle(cues, 5000, 500), null);
+    assert.strictEqual(api.getActiveSubtitle(cues, 5500, 500).text, 'Speaker A');
+  });
+
+  await test('GM_getValue / GM_setValue persists settings and cached subtitle safely', () => {
+    const gmStore = {};
+    const { api } = loadFrameSandbox({ isTop: true, gmStore });
+    api.saveSettings({ fontSize: 34, position: 'top', delayMs: -300, pillHidden: true });
+    const loaded = api.loadSettings();
+    assert.strictEqual(loaded.fontSize, 34);
+    assert.strictEqual(loaded.position, 'top');
+    assert.strictEqual(loaded.delayMs, -300);
+    assert.strictEqual(loaded.pillHidden, true);
+
+    assert.strictEqual(api.saveCachedSubtitle('ep01.srt', '1\n00:00:01,000 --> 00:00:02,000\nHi'), true);
+    const cached = api.loadCachedSubtitle();
+    assert.strictEqual(cached.fileName, 'ep01.srt');
+    assert.ok(cached.text.includes('Hi'));
+
+    // Reject oversized cache (> 2 MB)
+    const huge = 'a'.repeat(2100 * 1024);
+    assert.strictEqual(api.saveCachedSubtitle('huge.srt', huge), false);
+  });
+
+  await test('overlay renders DOM text normally and switches to native VTTCue when <video> itself is fullscreen', () => {
+    const video = createMockVideo({ currentTime: 2.0 });
+    const { api, doc } = loadFrameSandbox({ isTop: true, videos: [video] });
+    const cues = [{ id: '1', startMs: 1000, endMs: 4000, text: 'Hello fullscreen' }];
+
+    const startRes = api.startOverlaySession(cues, { fontSize: 26, position: 'bottom', delayMs: 0 });
+    assert.strictEqual(startRes.ok, true);
+    assert.strictEqual(api.overlayState.textEl.textContent, 'Hello fullscreen');
+    assert.strictEqual(api.overlayState.overlayEl.classList.contains('ss-visible'), true);
+    assert.strictEqual(api.overlayState.overlayEl.classList.contains('ss-backdrop-box'), false);
+    assert.strictEqual(video._tracks.length, 0);
+
+    // Optional soft box toggle applies class, transparent removes it
+    api.updateOverlaySession(null, { backdrop: 'box' });
+    assert.strictEqual(api.overlayState.overlayEl.classList.contains('ss-backdrop-box'), true);
+    api.updateOverlaySession(null, { backdrop: 'transparent' });
+    assert.strictEqual(api.overlayState.overlayEl.classList.contains('ss-backdrop-box'), false);
+
+    // Enter native <video> fullscreen
+    doc.fullscreenElement = video;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.strictEqual(api.overlayState.overlayEl.classList.contains('ss-visible'), false);
+    assert.strictEqual(video._tracks.length, 1);
+    assert.strictEqual(video._tracks[0].cues.length, 1);
+    assert.strictEqual(video._tracks[0].cues[0].text, 'Hello fullscreen');
+    assert.strictEqual(video._tracks[0].cues[0].line, 90);
+
+    // Exit fullscreen -> clears native cue, restores DOM overlay
+    doc.fullscreenElement = null;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.strictEqual(video._tracks[0].cues.length, 0);
+    assert.strictEqual(api.overlayState.overlayEl.classList.contains('ss-visible'), true);
+
+    api.stopOverlaySession();
+    assert.strictEqual(api.overlayState.active, false);
+  });
+
+  await test('cross-origin iframe video discovery and top -> iframe postMessage sync flow works end-to-end', () => {
+    const gmStore = {};
+    // 1. Boot top frame (no local videos)
+    const top = loadFrameSandbox({ isTop: true, videos: [], gmStore, origin: 'https://streaming-site.example' });
+    assert.strictEqual(top.registeredMenu.length, 2);
+
+    // Wire up child -> top postMessage proxy
+    let childWinRef = null;
+    const topProxyForChild = {
+      postMessage(data) {
+        top.win._receiveMessage(data, childWinRef);
+      },
+    };
+
+    // 2. Boot cross-origin embedded player iframe containing a playing <video>
+    const embeddedVideo = createMockVideo({ width: 960, height: 540, paused: false, currentTime: 10.0 });
+    const child = loadFrameSandbox({
+      isTop: false,
+      videos: [embeddedVideo],
+      gmStore: {},
+      topWindow: topProxyForChild,
+      origin: 'https://embed-player.other-origin.example',
+    });
+    childWinRef = {
+      postMessage(data) {
+        child.win._receiveMessage(data, top.win);
+      },
+    };
+
+    // Child reports its video to top
+    child.api.reportChildVideoToTop(true);
+
+    const target = top.api.topController.getBestVideoTarget();
+    assert.ok(target, 'Top frame should detect remote iframe video');
+    assert.strictEqual(target.kind, 'remote');
+    assert.strictEqual(target.frameId, child.api.FRAME_ID);
+
+    // 3. Load subtitle in top frame -> auto-starts sync & forwards cues to child iframe
+    top.api.topController.loadSubtitleText('movie.srt', '1\n00:00:09,000 --> 00:00:12,000\nEmbedded caption works!');
+    assert.strictEqual(top.api.topController.syncActive, true);
+    assert.strictEqual(child.api.overlayState.active, true);
+    assert.strictEqual(child.api.overlayState.textEl.textContent, 'Embedded caption works!');
+
+    // 4. Live delay nudge from top frame propagates to iframe immediately
+    top.api.topController.nudgeDelay(2000); // +2.0s later -> cueTime = 10.0 - 2.0 = 8.0s (before 9.0s cue)
+    assert.strictEqual(child.api.overlayState.settings.delayMs, 2000);
+    assert.strictEqual(child.api.overlayState.textEl.textContent, '');
+
+    // 5. Stop sync from top frame unmounts iframe overlay
+    top.api.topController.stopSync();
+    assert.strictEqual(child.api.overlayState.active, false);
+    assert.strictEqual(top.api.topController.syncActive, false);
+  });
+
+  await test('v1.1 detects pre-play hidden JWPlayer <video>, player iframes, and auto-arms until Play', () => {
+    // 1. Pre-play hidden JWPlayer <video> (width=0, height=0, paused=true)
+    const hiddenJwVideo = createMockVideo({ width: 0, height: 0, paused: true, currentTime: 0, duration: 0 });
+    hiddenJwVideo.readyState = 0;
+    const jw = loadFrameSandbox({ isTop: true, videos: [hiddenJwVideo] });
+    const info = jw.api.pickPrimaryVideoInfo();
+    assert.ok(info, 'Pre-play hidden <video> should still be detected');
+    assert.strictEqual(info.priority, 1);
+
+    // 2. Top page has a player-sized iframe (before video is created inside iframe)
+    const playerIframe = createMockElement('iframe');
+    playerIframe.isConnected = true;
+    playerIframe._rect = { width: 640, height: 360, left: 0, top: 0 };
+    playerIframe.setAttribute('allowfullscreen', '');
+    playerIframe.setAttribute('src', 'https://voe.sx/e/abc123');
+
+    const top = loadFrameSandbox({ isTop: true, videos: [], iframes: [playerIframe] });
+    assert.strictEqual(top.api.topController.hasPlayerPresence(), true);
+    assert.strictEqual(top.api.topController.ui.pill.hidden, false);
+
+    // 3. Loading subtitle before any <video> exists auto-arms -> auto-attaches when iframe reports <video>
+    top.api.topController.loadSubtitleText('ep.srt', '1\n00:00:01,000 --> 00:00:05,000\nAuto attached!');
+    assert.strictEqual(top.api.topController.armedWaitingForVideo, true);
+
+    let childRef = null;
+    const topProxy = { postMessage(data) { top.win._receiveMessage(data, childRef); } };
+    const lateVideo = createMockVideo({ width: 854, height: 480, paused: false, currentTime: 2.0 });
+    const child = loadFrameSandbox({ isTop: false, videos: [lateVideo], topWindow: topProxy });
+    childRef = { postMessage(data) { child.win._receiveMessage(data, top.win); } };
+
+    child.api.reportChildVideoToTop(true);
+    assert.strictEqual(top.api.topController.armedWaitingForVideo, false);
+    assert.strictEqual(top.api.topController.syncActive, true);
+    assert.strictEqual(child.api.overlayState.active, true);
+    assert.strictEqual(child.api.overlayState.textEl.textContent, 'Auto attached!');
+  });
+
+  await test('v1.1.2 works under Trusted Types CSP (zero innerHTML) and Tampermonkey window Proxy mismatch', () => {
+    assert.ok(!USERSCRIPT_SOURCE.includes('.innerHTML'), 'Userscript must not use innerHTML');
+    const video = createMockVideo({ width: 360, height: 202, paused: false });
+    const top = loadFrameSandbox({ isTop: true, simulateProxyMismatch: true, videos: [video] });
+    assert.strictEqual(top.api.IS_TOP, true);
+    assert.ok(top.api.topController.ui, 'UI should mount cleanly under Trusted Types CSP');
+    assert.strictEqual(top.api.topController.ui.pill.hidden, false);
+  });
+
+  await test('v1.2.0 triggers Light DOM file picker (no accept filter) on button click and keeps CC bar in iframe fullscreen', () => {
+    const video = createMockVideo({ width: 390, height: 220, paused: false });
+    const top = loadFrameSandbox({ isTop: true, videos: [video] });
+    top.api.topController.setDrawerOpen(true);
+
+    let clicked = false;
+    const origCreate = top.doc.createElement.bind(top.doc);
+    top.doc.createElement = (tag) => {
+      const node = origCreate(tag);
+      if (tag === 'input') {
+        node.click = () => { clicked = true; };
+      }
+      return node;
+    };
+
+    top.api.topController.ui.filePickBtn.dispatchEvent({ type: 'click' });
+    assert.strictEqual(clicked, true, 'Light DOM file input .click() must be invoked synchronously');
+    const lightInput = top.doc.getElementById('sub-stream-imported-file-input');
+    assert.ok(lightInput, 'File input must live in Light DOM for Android Edge');
+    assert.strictEqual(lightInput.getAttribute('accept'), null, 'Must omit accept filter so Android shows .srt files');
+
+    // Child iframe entering container fullscreen before subs are loaded still shows CC bar
+    const fsContainer = createMockElement('div');
+    fsContainer.isConnected = true;
+    const childVideo = createMockVideo({ width: 800, height: 450, paused: false });
+    const child = loadFrameSandbox({ isTop: false, videos: [childVideo], topWindow: { postMessage() {} } });
+    child.doc.fullscreenElement = fsContainer;
+    child.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.ok(child.api.overlayState.fsBarEl, 'Fullscreen CC bar should mount in child iframe even before subs are loaded');
+  });
+
+  await test('v1.3.0 auto-restores saved subtitle on page refresh, supports fullscreen size/color controls, and prevents CC ghost-click/vanishing', () => {
+    // 1. Save subtitle on page load #1, then simulate page refresh (fresh sandbox, same gmStore + URL)
+    const gmStore = {};
+    const vid1 = createMockVideo({ currentTime: 2.0 });
+    const firstLoad = loadFrameSandbox({ isTop: true, videos: [vid1], gmStore, origin: 'https://watch.example' });
+    firstLoad.win.location.pathname = '/movie/dldss-596';
+    firstLoad.win.location.search = '';
+    firstLoad.api.topController.loadSubtitleText('dldss-596.srt', '1\n00:00:01,000 --> 00:00:04,000\nPersisted line!');
+    assert.strictEqual(firstLoad.api.topController.syncActive, true);
+
+    const vid2 = createMockVideo({ currentTime: 2.0 });
+    const refreshed = loadFrameSandbox({ isTop: true, videos: [vid2], gmStore, origin: 'https://watch.example' });
+    // Note: sandbox booted with location.pathname undefined on init; set matching pageKey & call restore directly too:
+    assert.strictEqual(refreshed.api.loadCachedSubtitle().fileName, 'dldss-596.srt');
+    refreshed.win.location.pathname = '/movie/dldss-596';
+    refreshed.win.location.search = '';
+    assert.strictEqual(refreshed.api.topController.restoreSubtitleForCurrentPage(), true);
+    assert.strictEqual(refreshed.api.topController.fileName, 'dldss-596.srt');
+    assert.strictEqual(refreshed.api.topController.syncActive, true);
+    assert.strictEqual(refreshed.api.overlayState.textEl.textContent, 'Persisted line!');
+
+    // 2. Fullscreen size (A+) and color swatch (#ffe44d) update overlay + dynamic video::cue style
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    refreshed.doc.fullscreenElement = fsDiv;
+    refreshed.doc.dispatchEvent({ type: 'fullscreenchange' });
+    const fsBar = refreshed.api.overlayState.fsBarEl;
+    assert.ok(fsBar, 'Fullscreen bar should mount');
+    // Expand fullscreen bar by clicking collapsed CC button
+    fsBar.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(fsBar.children.length, 2, 'Expanded fullscreen bar should have 2 rows (timing + size/color)');
+    const row2 = fsBar.children[1];
+    const startFontSize = refreshed.api.overlayState.settings.fontSize;
+    const incBtn = row2.children[2]; // A+
+    incBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(refreshed.api.overlayState.settings.fontSize, startFontSize + 2);
+    const yellowSwatch = row2.children[4]; // #ffe44d (second swatch)
+    yellowSwatch.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(refreshed.api.overlayState.settings.textColor, '#ffe44d');
+    assert.strictEqual(refreshed.api.overlayState.overlayEl.style.getPropertyValue('--ss-text-color'), '#ffe44d');
+    const cueStyle = refreshed.doc.getElementById('sub-stream-imported-cue-style');
+    assert.ok(cueStyle && cueStyle.textContent.includes('#ffe44d'), 'Dynamic video::cue style should use selected textColor');
+
+    // 3. Exit fullscreen -> CC button opens on click, resists immediate ghost-click on backdrop, and stays latched if video briefly disappears
+    refreshed.doc.fullscreenElement = null;
+    refreshed.doc.dispatchEvent({ type: 'fullscreenchange' });
+    refreshed.api.topController.ui.pill.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+    assert.strictEqual(refreshed.api.topController.drawerOpen, true);
+    refreshed.api.topController.ui.backdrop.dispatchEvent({ type: 'click', target: refreshed.api.topController.ui.backdrop });
+    assert.strictEqual(refreshed.api.topController.drawerOpen, true, 'Ghost click within 250ms must not slam drawer closed');
+    refreshed.api.topController.setDrawerOpen(false);
+    // Simulate temporary video removal during server switch -> CC pill remains visible because everSawPlayer latched
+    vid2.isConnected = false;
+    refreshed.api.topController.renderUi();
+    assert.strictEqual(refreshed.api.topController.ui.pill.hidden, false, 'CC pill must stay visible during server switch');
+  });
+
+  await test('v1.3.1 sets exact VTTCue endTime, clears on timeupdate silence, and ignores short muted ad loops', () => {
+    const adLoop = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 3.0, duration: 15 });
+    adLoop.muted = true;
+    adLoop.loop = true;
+    const movie = createMockVideo({ width: 960, height: 540, paused: false, currentTime: 2.0, duration: 5400 });
+    movie.muted = false;
+    movie.loop = false;
+
+    const { api, doc } = loadFrameSandbox({ isTop: true, videos: [adLoop, movie] });
+    const picked = api.pickPrimaryVideoInfo();
+    assert.strictEqual(picked.video, movie, 'Main movie should beat short muted looping ad video');
+
+    api.startOverlaySession([{ id: '1', startMs: 1000, endMs: 4000, text: 'Dialogue line' }], { delayMs: 500 });
+    doc.fullscreenElement = movie;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.strictEqual(movie._tracks.length, 1);
+    assert.strictEqual(movie._tracks[0].cues.length, 1);
+    // Exact cue start/end shifted by +500ms delay: 1.5s .. 4.5s (NOT now + 60!)
+    assert.strictEqual(movie._tracks[0].cues[0].startTime, 1.5);
+    assert.strictEqual(movie._tracks[0].cues[0].endTime, 4.5);
+
+    // Move into silence (5.0s) and trigger timeupdate -> clears immediately even without rAF
+    movie.currentTime = 5.0;
+    movie.dispatchEvent({ type: 'timeupdate' });
+    assert.strictEqual(movie._tracks[0].cues.length, 0);
+    assert.strictEqual(api.overlayState.textEl.textContent, '');
+  });
+
+  await test('v1.5.0 fullscreen gestures: SVG icons (no emojis), horizontal scrub, ±10s double-tap, and player control-bar CC injection', () => {
+    // 0. Ensure zero emoji characters exist in the userscript
+    assert.strictEqual(/[\u{1F300}-\u{1FAFF}\u2600-\u26FF\u23E9-\u23EC]/u.test(USERSCRIPT_SOURCE), false, 'Userscript must not use emoji icons');
+
+    const movie = createMockVideo({ width: 800, height: 400, paused: false, currentTime: 30, duration: 120 });
+    movie.volume = 0.5;
+    movie.muted = true;
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    fsDiv._rect = { left: 0, top: 0, width: 800, height: 400 };
+
+    // Simulate JWPlayer control bar inside fullscreen element
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    const jwFsBtn = createMockElement('button');
+    jwFsBtn.classList.add('jw-icon-fullscreen');
+    jwBar.appendChild(jwFsBtn);
+    fsDiv.appendChild(jwBar);
+
+    const { api, doc } = loadFrameSandbox({ isTop: true, videos: [movie] });
+    api.startOverlaySession([{ id: '1', startMs: 0, endMs: 60000, text: 'Test line' }], {});
+    doc.fullscreenElement = fsDiv;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.strictEqual(api.fsGestureState.host, fsDiv);
+
+    // Player control-bar CC button should be injected right before .jw-icon-fullscreen
+    assert.strictEqual(api.overlayState.fsDockedToPlayer, true);
+    assert.strictEqual(jwBar.children[0].id, 'sub-stream-imported-player-cc');
+    assert.strictEqual(jwBar.children[1], jwFsBtn);
+    assert.strictEqual(api.overlayState.fsBarEl, null, 'Docked mode should not float a separate bar while collapsed');
+
+    // Clicking injected CC button opens docked 2-row popover
+    jwBar.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.ok(api.overlayState.fsBarEl && api.overlayState.fsBarEl.classList.contains('ss-fs-docked'));
+    assert.strictEqual(api.overlayState.fsBarEl.children.length, 2);
+
+    const makeTouch = (id, x, y) => ({ identifier: id, clientX: x, clientY: y });
+    const fire = (type, x, y, extra = {}) => {
+      fsDiv.dispatchEvent({
+        type,
+        target: fsDiv,
+        touches: type === 'touchend' ? [] : [makeTouch(1, x, y)],
+        preventDefault() {},
+        stopPropagation() {},
+        ...extra,
+      });
+    };
+
+    // 1. Right side (x=700) swipe UP -> increases volume and unmutes, SVG icon in HUD
+    fire('touchstart', 700, 220);
+    fire('touchmove', 700, 100);
+    fire('touchend', 700, 100);
+    assert.ok(movie.volume > 0.9, `Expected volume near 1.0, got ${movie.volume}`);
+    assert.strictEqual(movie.muted, false, 'Swiping volume up should unmute');
+    assert.strictEqual(api.fsGestureState.hudEl.children[0].children[0].tagName, 'SVG');
+
+    // 2. Left side (x=100) swipe DOWN -> dims brightness
+    fire('touchstart', 100, 150);
+    fire('touchmove', 100, 270);
+    fire('touchend', 100, 270);
+    assert.ok(api.fsGestureState.brightness < 0.7, `Expected dimmed brightness, got ${api.fsGestureState.brightness}`);
+    assert.ok(String(movie.style.filter).includes('brightness('), 'Should apply CSS brightness filter to video');
+
+    // 3. Horizontal swipe RIGHT from center (x=400 -> 560) -> scrubs forward
+    fire('touchstart', 400, 200);
+    fire('touchmove', 560, 202);
+    fire('touchend', 560, 202);
+    assert.ok(movie.currentTime > 35, `Expected horizontal scrub forward > 35s, got ${movie.currentTime}`);
+
+    // 4. Horizontal swipe LEFT (x=500 -> 340) -> scrubs backward
+    const beforeLeftScrub = movie.currentTime;
+    fire('touchstart', 500, 200);
+    fire('touchmove', 340, 198);
+    fire('touchend', 340, 198);
+    assert.ok(movie.currentTime < beforeLeftScrub - 5, 'Expected horizontal scrub backward');
+
+    // 5. Double-tap RIGHT -> +10s scrub, rapid 3rd tap -> +10s again
+    movie.currentTime = 30;
+    fire('touchstart', 700, 200); fire('touchend', 700, 200);
+    fire('touchstart', 702, 201); fire('touchend', 702, 201);
+    assert.strictEqual(movie.currentTime, 40);
+    fire('touchstart', 701, 200); fire('touchend', 701, 200);
+    assert.strictEqual(movie.currentTime, 50);
+
+    // 6. Double-tap LEFT -> -10s scrub (50 -> 40)
+    fire('touchstart', 100, 200); fire('touchend', 100, 200);
+    fire('touchstart', 101, 202); fire('touchend', 101, 202);
+    assert.strictEqual(movie.currentTime, 40);
+
+    // 7. Center double-tap (x=400) and bottom control bar taps (y=380) must NOT scrub
+    fire('touchstart', 400, 200); fire('touchend', 400, 200);
+    fire('touchstart', 400, 200); fire('touchend', 400, 200);
+    assert.strictEqual(movie.currentTime, 40);
+    fire('touchstart', 700, 380); fire('touchend', 700, 380);
+    fire('touchstart', 700, 380); fire('touchend', 700, 380);
+    assert.strictEqual(movie.currentTime, 40);
+
+    // 8. Toggle gestures OFF detaches listeners; exiting fullscreen resets brightness & removes injected CC button
+    api.topController.setGesturesEnabled(false);
+    assert.strictEqual(api.fsGestureState.host, null);
+    api.topController.setGesturesEnabled(true);
+    doc.fullscreenElement = null;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.strictEqual(api.fsGestureState.brightness, 1.0);
+    assert.strictEqual(movie.style.filter, '');
+    assert.strictEqual(api.overlayState.fsPlayerBtnEl, null);
+    assert.strictEqual(jwBar.children.length, 1);
+  });
+
+  await test('v1.6.0 Subtitle Cat search, smart code/title detection, and end-to-end in-fullscreen iframe fetch', async () => {
+    // 1. Smart code & title extraction
+    const codeCtx = loadFrameSandbox({ isTop: true, title: 'DLDSS-596 Watch Online 1080p HD', pathname: '/videos/dldss-596' });
+    assert.strictEqual(codeCtx.api.extractPageSearchQuery(), 'DLDSS-596');
+    const titleCtx = loadFrameSandbox({ isTop: true, title: 'The Boys S05E08 - Watch Online Free HD', pathname: '/watch/the-boys' });
+    assert.strictEqual(titleCtx.api.extractPageSearchQuery(), 'The Boys S05E08');
+
+    // 2. Live Subtitle Cat HTML parsing (search table + detail page EN / FIL / English-orig)
+    const searchHtml = `
+      <table class="table sub-table"><tbody>
+        <tr>
+          <td><a href="subs/1834/DLDSS-596-javgg.net-en.html">DLDSS-596-javgg.net-en</a> (translated from English)</td>
+          <td class="sub-table__stars">&nbsp;</td>
+          <td class="sub-table__metric"><span class="sub-table__metric-value">8 KB</span></td>
+          <td class="sub-table__metric"><span class="sub-table__metric-value">2 downloads</span></td>
+          <td class="sub-table__metric"><span class="sub-table__metric-value">2 languages</span></td>
+        </tr>
+        <tr>
+          <td><a href="subs/1834/DLDSS-596.zh-cn%28by%20transub%29.html">DLDSS-596.zh-cn(by transub)</a> (translated from Chinese)</td>
+          <td class="sub-table__stars">&nbsp;</td>
+          <td class="sub-table__metric"><span class="sub-table__metric-value">34 KB</span></td>
+          <td class="sub-table__metric"><span class="sub-table__metric-value">12 downloads</span></td>
+          <td class="sub-table__metric"><span class="sub-table__metric-value">12 languages</span></td>
+        </tr>
+      </tbody></table>
+    `;
+    const parsedSearch = codeCtx.api.parseSubtitleCatSearchResults(searchHtml);
+    assert.strictEqual(parsedSearch.length, 2);
+    assert.strictEqual(parsedSearch[0].title, 'DLDSS-596-javgg.net-en');
+    assert.strictEqual(parsedSearch[0].size, '8 KB');
+    assert.strictEqual(parsedSearch[1].detailUrl, 'https://www.subtitlecat.com/subs/1834/DLDSS-596.zh-cn%28by%20transub%29.html');
+
+    const detailHtmlZh = `
+      <a href="/subs/1834/DLDSS-596.zh-cn(by transub)-en.srt">Download</a>
+      <button onclick="translate_from_server_folder('tl', 'DLDSS-596.zh-cn(by transub)-orig.srt', '/subs/1834/')">Translate</button>
+    `;
+    const parsedDetailZh = codeCtx.api.parseSubtitleCatDetailOptions(detailHtmlZh, 'translated from Chinese');
+    assert.strictEqual(parsedDetailZh.pickForLang('en').url, 'https://www.subtitlecat.com/subs/1834/DLDSS-596.zh-cn(by%20transub)-en.srt');
+    assert.strictEqual(parsedDetailZh.pickForLang('tl'), null);
+    assert.ok(parsedDetailZh.readyTracks.length >= 2);
+
+    const detailHtmlEnOrig = `
+      <button onclick="translate_from_server_folder('af', 'DLDSS-596-javgg.net-en-orig.srt', '/subs/1834/')">Translate</button>
+    `;
+    const parsedDetailEn = codeCtx.api.parseSubtitleCatDetailOptions(detailHtmlEnOrig, 'translated from English');
+    assert.strictEqual(parsedDetailEn.pickForLang('en').url, 'https://www.subtitlecat.com/subs/1834/DLDSS-596-javgg.net-en-orig.srt');
+
+    // 3. End-to-end in-fullscreen iframe search via GM_xmlhttpRequest
+    const gmStore = {};
+    const srtPayload = '1\n00:00:01,000 --> 00:00:06,000\nDirect fullscreen subtitle works!';
+    const mockXhr = (opts) => {
+      if (opts.url.includes('index.php?search=')) {
+        opts.onload({ status: 200, responseText: searchHtml });
+      } else if (opts.url.endsWith('.html')) {
+        opts.onload({ status: 200, responseText: detailHtmlZh });
+      } else if (opts.url.endsWith('.srt')) {
+        opts.onload({ status: 200, responseText: srtPayload });
+      } else {
+        opts.onload({ status: 404, responseText: '' });
+      }
+    };
+
+    const top = loadFrameSandbox({
+      isTop: true,
+      title: 'DLDSS-596 Watch Online',
+      pathname: '/movie/dldss-596',
+      gmStore,
+      gmXhrHandler: mockXhr,
+      origin: 'https://catalog.example',
+    });
+
+    let childRef = null;
+    const topProxy = { postMessage(data) { top.win._receiveMessage(data, childRef); } };
+    const movie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 3.0 });
+    const child = loadFrameSandbox({
+      isTop: false,
+      videos: [movie],
+      gmStore,
+      gmXhrHandler: mockXhr,
+      topWindow: topProxy,
+      origin: 'https://embed.other.example',
+    });
+    childRef = { postMessage(data) { child.win._receiveMessage(data, top.win); } };
+
+    // Child reports video -> Top sends frame:page-meta with DLDSS-596!
+    child.api.reportChildVideoToTop(true);
+    assert.strictEqual(child.api.overlayState.pageQueryHint, 'DLDSS-596');
+
+    // Child enters fullscreen with JWPlayer bar -> click CC -> click Search -> auto-fetches results -> click result
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    fsDiv.appendChild(jwBar);
+    child.doc.fullscreenElement = fsDiv;
+    child.doc.dispatchEvent({ type: 'fullscreenchange' });
+
+    // Tap injected CC icon
+    jwBar.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    // Tap Search button (first button in Row 1)
+    child.api.overlayState.fsBarEl.children[0].children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.strictEqual(child.api.overlayState.fsSearchQuery, 'DLDSS-596');
+    assert.strictEqual(child.api.overlayState.fsSearchResults.length, 2);
+
+    // Tap second result (Chinese-origin with pre-generated -en.srt)
+    const resultsBox = child.api.overlayState.fsBarEl.children.find((c) => c.className === 'ss-fs-results');
+    assert.ok(resultsBox && resultsBox.children.length === 2);
+    resultsBox.children[1].dispatchEvent({ type: 'click', stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.strictEqual(child.api.overlayState.active, true);
+    assert.strictEqual(child.api.overlayState.textEl.textContent, 'Direct fullscreen subtitle works!');
+    assert.strictEqual(top.api.topController.syncActive, true);
+    assert.strictEqual(top.api.loadCachedSubtitle().fileName, 'DLDSS-596.zh-cn(by transub)-en.srt');
+  });
+
+  await test('v1.6.1 docks CC into generic custom player control bars before subs load and menu commands always reveal UI', () => {
+    // 1. Custom player with unknown class names (e.g. roshy.tv / custom embed), top-frame, NO subtitles loaded yet
+    const movie = createMockVideo({ width: 800, height: 450, paused: false });
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    fsDiv._rect = { left: 0, top: 0, width: 800, height: 450 };
+    const customControls = createMockElement('div');
+    customControls.className = 'roshy-bottom-bar';
+    const customFsBtn = createMockElement('button');
+    customFsBtn.setAttribute('aria-label', 'Toggle Fullscreen');
+    customFsBtn._rect = { left: 740, top: 400, width: 40, height: 40 };
+    customControls.appendChild(customFsBtn);
+    fsDiv.appendChild(customControls);
+
+    const { api, doc } = loadFrameSandbox({ isTop: true, videos: [movie] });
+    doc.fullscreenElement = fsDiv;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+
+    assert.strictEqual(api.overlayState.fsDockedToPlayer, true, 'Should dock CC into generic custom player bar');
+    assert.strictEqual(customControls.children[0].id, 'sub-stream-imported-player-cc');
+    assert.strictEqual(customControls.children[1], customFsBtn);
+    assert.strictEqual(api.topController.ui.pill.hidden, true, 'Floating pill should hide while docked in fullscreen');
+
+    // 2. Menu commands work even on a catalog page with zero videos (like Jav.Guru)
+    const catalog = loadFrameSandbox({ isTop: true, videos: [] });
+    const openCmd = catalog.registeredMenu.find((m) => m.label === 'Open Sub Stream Sync');
+    const showBtnCmd = catalog.registeredMenu.find((m) => m.label === 'Show Floating CC Button');
+    assert.ok(openCmd && showBtnCmd);
+
+    openCmd.fn();
+    assert.strictEqual(catalog.api.topController.drawerOpen, true);
+    assert.strictEqual(catalog.api.topController.ui.backdrop.hidden, false);
+
+    // Calling Show Floating CC Button twice always keeps pillMode === 'always' and pill visible
+    showBtnCmd.fn();
+    showBtnCmd.fn();
+    assert.strictEqual(catalog.api.topController.settings.pillMode, 'always');
+    assert.strictEqual(catalog.api.topController.drawerOpen, false);
+    assert.strictEqual(catalog.api.topController.ui.pill.hidden, false);
+  });
+
+  await test('v1.6.2 detects lazy/hidden embed iframes (data-src) and opens drawer on 3-finger tap', () => {
+    const lazyIframe = createMockElement('iframe');
+    lazyIframe.isConnected = true;
+    lazyIframe._rect = { width: 0, height: 0, left: 0, top: 0 };
+    lazyIframe.setAttribute('data-src', 'https://voe.sx/e/xyz789');
+
+    const page = loadFrameSandbox({ isTop: true, videos: [], iframes: [lazyIframe] });
+    page.win.getComputedStyle = () => ({ display: 'none', visibility: 'hidden', opacity: '0' });
+    assert.strictEqual(page.api.detectPlayerIframes().length, 1, 'Hidden data-src embed iframe should be detected');
+    assert.strictEqual(page.api.topController.ui.pill.hidden, false, 'Floating CC pill should be visible immediately');
+
+    // 3-finger tap opens drawer even on a page with zero videos/iframes
+    const blank = loadFrameSandbox({ isTop: true, videos: [], iframes: [] });
+    blank.doc.dispatchEvent({ type: 'touchstart', touches: [{}, {}, {}] });
+    assert.strictEqual(blank.api.topController.drawerOpen, true);
+    assert.strictEqual(blank.api.topController.ui.backdrop.hidden, false);
+  });
+
+  await test('v1.6.3 auto-unlocks legacy hidden pill on load and opens drawer on 2-finger quick tap (ignores pinch)', () => {
+    // 1. Legacy v1.0-v1.6.2 storage with pillHidden:true and no settingsRev -> auto-unlocked to auto
+    const gmStore = {
+      'substream.imported.settings.v1': JSON.stringify({ pillHidden: true, pillMode: 'hidden', fontSize: 26 }),
+    };
+    const unlocked = loadFrameSandbox({ isTop: true, videos: [], gmStore });
+    assert.strictEqual(unlocked.api.topController.settings.pillMode, 'auto');
+    assert.strictEqual(unlocked.api.topController.settings.pillHidden, false);
+
+    // 2. Pinch-zoom (2 fingers moving > 18px) must NOT open drawer
+    unlocked.doc.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }] });
+    unlocked.doc.dispatchEvent({ type: 'touchmove', touches: [{ clientX: 60, clientY: 200 }, { clientX: 240, clientY: 200 }] });
+    unlocked.doc.dispatchEvent({ type: 'touchend', touches: [] });
+    assert.strictEqual(unlocked.api.topController.drawerOpen, false);
+
+    // 3. Clean 2-finger quick tap opens drawer immediately and resists 400ms Android delayed click
+    unlocked.doc.dispatchEvent({ type: 'touchstart', touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }] });
+    unlocked.doc.dispatchEvent({ type: 'touchend', touches: [] });
+    assert.strictEqual(unlocked.api.topController.drawerOpen, true);
+    assert.strictEqual(unlocked.api.topController.ui.backdrop.hidden, false);
+    unlocked.api.topController.drawerOpenedAt = Date.now() - 400;
+    unlocked.api.topController.ui.backdrop.dispatchEvent({ type: 'click', target: unlocked.api.topController.ui.backdrop });
+    assert.strictEqual(unlocked.api.topController.drawerOpen, true, '400ms Android synthetic click must not close drawer');
+  });
+
+  await test('v1.6.5 self-heals CC button if player wipes control bar after loading subtitle', () => {
+    const movie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 2 });
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    fsDiv.appendChild(jwBar);
+
+    const { api, doc } = loadFrameSandbox({ isTop: true, videos: [movie] });
+    api.startOverlaySession([{ id: '1', startMs: 1000, endMs: 5000, text: 'Active line' }], {});
+    doc.fullscreenElement = fsDiv;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.ok(api.overlayState.fsPlayerBtnEl && api.overlayState.fsPlayerBtnEl.isConnected);
+
+    // Simulate player rebuilding its control bar DOM and wiping our injected CC button!
+    api.overlayState.fsPlayerBtnEl.remove();
+    assert.strictEqual(api.overlayState.fsPlayerBtnEl.isConnected, false);
+
+    // Next overlay tick self-heals and re-injects the CC button into jwBar
+    api.renderOverlayTick();
+    assert.ok(api.overlayState.fsPlayerBtnEl && api.overlayState.fsPlayerBtnEl.isConnected, 'CC button should auto-reinject after player DOM wipe');
+    assert.strictEqual(jwBar.children[0].id, 'sub-stream-imported-player-cc');
+  });
+})();
