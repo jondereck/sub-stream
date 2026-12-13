@@ -273,7 +273,7 @@ function loadFrameSandbox({ isTop = true, simulateProxyMismatch = false, videos 
   const win = {
     innerWidth: 390,
     innerHeight: 844,
-    location: { origin, pathname, search: '' },
+    location: { origin, hostname: new URL(origin).hostname, pathname, search: '' },
     VTTCue: MockVTTCue,
     getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
     addEventListener(type, fn) {
@@ -288,6 +288,9 @@ function loadFrameSandbox({ isTop = true, simulateProxyMismatch = false, videos 
     _receiveMessage(data, source) {
       const evt = { data, source };
       (windowListeners.get('message') || []).forEach((fn) => fn(evt));
+    },
+    _dispatchWindowEvent(type, evt = {}) {
+      (windowListeners.get(type) || []).forEach((fn) => fn({ type, ...evt }));
     },
   };
   win.self = win;
@@ -497,7 +500,7 @@ Second cue`;
     const gmStore = {};
     // 1. Boot top frame (no local videos)
     const top = loadFrameSandbox({ isTop: true, videos: [], gmStore, origin: 'https://streaming-site.example' });
-    assert.strictEqual(top.registeredMenu.length, 2);
+    assert.strictEqual(top.registeredMenu.length, 4);
 
     // Wire up child -> top postMessage proxy
     let childWinRef = null;
@@ -624,26 +627,20 @@ Second cue`;
     assert.ok(child.api.overlayState.fsBarEl, 'Fullscreen CC bar should mount in child iframe even before subs are loaded');
   });
 
-  await test('v1.3.0 auto-restores saved subtitle on page refresh, supports fullscreen size/color controls, and prevents CC ghost-click/vanishing', () => {
-    // 1. Save subtitle on page load #1, then simulate page refresh (fresh sandbox, same gmStore + URL)
+  await test('v1.3.0 auto-restores saved subtitle on same-page refresh, supports fullscreen size/color controls, and prevents CC ghost-click/vanishing', () => {
     const gmStore = {};
     const vid1 = createMockVideo({ currentTime: 2.0 });
-    const firstLoad = loadFrameSandbox({ isTop: true, videos: [vid1], gmStore, origin: 'https://watch.example' });
-    firstLoad.win.location.pathname = '/movie/dldss-596';
-    firstLoad.win.location.search = '';
+    const firstLoad = loadFrameSandbox({ isTop: true, videos: [vid1], gmStore, origin: 'https://watch.example', pathname: '/movie/dldss-596' });
     firstLoad.api.topController.loadSubtitleText('dldss-596.srt', '1\n00:00:01,000 --> 00:00:04,000\nPersisted line!');
     assert.strictEqual(firstLoad.api.topController.syncActive, true);
 
+    // Refreshing the exact same video page auto-restores & auto-starts syncing!
     const vid2 = createMockVideo({ currentTime: 2.0 });
-    const refreshed = loadFrameSandbox({ isTop: true, videos: [vid2], gmStore, origin: 'https://watch.example' });
-    // Note: sandbox booted with location.pathname undefined on init; set matching pageKey & call restore directly too:
-    assert.strictEqual(refreshed.api.loadCachedSubtitle().fileName, 'dldss-596.srt');
-    refreshed.win.location.pathname = '/movie/dldss-596';
-    refreshed.win.location.search = '';
-    assert.strictEqual(refreshed.api.topController.restoreSubtitleForCurrentPage(), true);
+    const refreshed = loadFrameSandbox({ isTop: true, videos: [vid2], gmStore, origin: 'https://watch.example', pathname: '/movie/dldss-596' });
     assert.strictEqual(refreshed.api.topController.fileName, 'dldss-596.srt');
     assert.strictEqual(refreshed.api.topController.syncActive, true);
     assert.strictEqual(refreshed.api.overlayState.textEl.textContent, 'Persisted line!');
+    assert.strictEqual(refreshed.api.loadCachedSubtitle().fileName, 'dldss-596.srt');
 
     // 2. Fullscreen size (A+) and color swatch (#ffe44d) update overlay + dynamic video::cue style
     const fsDiv = createMockElement('div');
@@ -667,15 +664,15 @@ Second cue`;
     const cueStyle = refreshed.doc.getElementById('sub-stream-imported-cue-style');
     assert.ok(cueStyle && cueStyle.textContent.includes('#ffe44d'), 'Dynamic video::cue style should use selected textColor');
 
-    // 3. Exit fullscreen -> CC button opens on click, resists immediate ghost-click on backdrop, and stays latched if video briefly disappears
+    // 3. Exit fullscreen -> floating pill launches Unified Player when video exists; drawer resists immediate ghost-click on backdrop, and pill stays latched if video briefly disappears
     refreshed.doc.fullscreenElement = null;
     refreshed.doc.dispatchEvent({ type: 'fullscreenchange' });
-    refreshed.api.topController.ui.pill.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+    refreshed.api.topController.setDrawerOpen(true);
     assert.strictEqual(refreshed.api.topController.drawerOpen, true);
     refreshed.api.topController.ui.backdrop.dispatchEvent({ type: 'click', target: refreshed.api.topController.ui.backdrop });
     assert.strictEqual(refreshed.api.topController.drawerOpen, true, 'Ghost click within 250ms must not slam drawer closed');
     refreshed.api.topController.setDrawerOpen(false);
-    // Simulate temporary video removal during server switch -> CC pill remains visible because everSawPlayer latched
+    // Simulate temporary video removal during server switch -> pill remains visible because everSawPlayer latched
     vid2.isConnected = false;
     refreshed.api.topController.renderUi();
     assert.strictEqual(refreshed.api.topController.ui.pill.hidden, false, 'CC pill must stay visible during server switch');
@@ -933,6 +930,7 @@ Second cue`;
     assert.strictEqual(child.api.overlayState.active, true);
     assert.strictEqual(child.api.overlayState.textEl.textContent, 'Direct fullscreen subtitle works!');
     assert.strictEqual(top.api.topController.syncActive, true);
+    assert.strictEqual(top.api.topController.fileName, 'DLDSS-596.zh-cn(by transub)-en.srt');
     assert.strictEqual(top.api.loadCachedSubtitle().fileName, 'DLDSS-596.zh-cn(by transub)-en.srt');
   });
 
@@ -962,7 +960,7 @@ Second cue`;
     // 2. Menu commands work even on a catalog page with zero videos (like Jav.Guru)
     const catalog = loadFrameSandbox({ isTop: true, videos: [] });
     const openCmd = catalog.registeredMenu.find((m) => m.label === 'Open Sub Stream Sync');
-    const showBtnCmd = catalog.registeredMenu.find((m) => m.label === 'Show Floating CC Button');
+    const showBtnCmd = catalog.registeredMenu.find((m) => /Show Floating (Expand|CC) Button/.test(m.label));
     assert.ok(openCmd && showBtnCmd);
 
     openCmd.fn();
@@ -1042,5 +1040,360 @@ Second cue`;
     api.renderOverlayTick();
     assert.ok(api.overlayState.fsPlayerBtnEl && api.overlayState.fsPlayerBtnEl.isConnected, 'CC button should auto-reinject after player DOM wipe');
     assert.strictEqual(jwBar.children[0].id, 'sub-stream-imported-player-cc');
+  });
+
+  await test('v1.6.6 handles nested fullscreen buttons without NotFoundError and falls back when control bar is hidden by ancestor', () => {
+    // 1. Video.js bar where .vjs-fullscreen-control is nested inside a right-group wrapper
+    const movie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 2 });
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    const vjsBar = createMockElement('div');
+    vjsBar.classList.add('vjs-control-bar');
+    const rightGroup = createMockElement('div');
+    rightGroup.className = 'vjs-right-group';
+    const fsBtn = createMockElement('button');
+    fsBtn.classList.add('vjs-fullscreen-control');
+    rightGroup.appendChild(fsBtn);
+    vjsBar.appendChild(rightGroup);
+    fsDiv.appendChild(vjsBar);
+
+    const { api, doc, win } = loadFrameSandbox({ isTop: true, videos: [movie] });
+    api.startOverlaySession([{ id: '1', startMs: 1000, endMs: 5000, text: 'Loaded subtitle' }], {});
+    doc.fullscreenElement = fsDiv;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+
+    assert.strictEqual(api.overlayState.fsDockedToPlayer, true, 'Should dock into nested rightGroup without throwing');
+    assert.strictEqual(rightGroup.children[0].id, 'sub-stream-imported-player-cc');
+    assert.strictEqual(rightGroup.children[1], fsBtn);
+
+    // 2. If an ancestor of the control bar is display:none (e.g. player hides bar when built-in CC loads),
+    // fallback immediately to floating #sub-stream-imported-fs-bar!
+    const hiddenWrap = createMockElement('div');
+    hiddenWrap.style.display = 'none';
+    const hiddenBar = createMockElement('div');
+    hiddenBar.classList.add('jw-button-container');
+    hiddenWrap.appendChild(hiddenBar);
+    const fsDiv2 = createMockElement('div');
+    fsDiv2.isConnected = true;
+    fsDiv2.appendChild(hiddenWrap);
+
+    win.getComputedStyle = (el) => ({
+      display: el === hiddenWrap ? 'none' : 'flex',
+      visibility: 'visible',
+      opacity: '1',
+    });
+    doc.fullscreenElement = fsDiv2;
+    doc.dispatchEvent({ type: 'fullscreenchange' });
+
+    assert.strictEqual(api.overlayState.fsDockedToPlayer, false, 'Must NOT dock into ancestor-hidden bar');
+    assert.strictEqual(api.overlayState.fsPlayerBtnEl, null);
+    assert.ok(api.overlayState.fsBarEl && api.overlayState.fsBarEl.isConnected, 'Should fall back to visible floating fullscreen CC bar');
+  });
+
+  await test('v1.7.5 auto-restores subtitle on same-page refresh, skips different video URLs, and manual Clear wipes both memory and cache', () => {
+    // 1. Saved subtitle on /watch/ep1 auto-restores on /watch/ep1, but NOT on /watch/ep2!
+    const gmStore = {
+      'substream.imported.lastSub.v1': JSON.stringify({
+        fileName: 'ep1.srt',
+        text: '1\n00:00:01,000 --> 00:00:05,000\nEpisode 1 line',
+        pageKey: 'https://roshy.tv/watch/ep1',
+        autoSync: true,
+      }),
+    };
+    const otherMovie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 2 });
+    const otherPage = loadFrameSandbox({ isTop: true, videos: [otherMovie], gmStore, origin: 'https://roshy.tv', pathname: '/watch/ep2' });
+    assert.strictEqual(otherPage.api.topController.cues.length, 0, 'Different video URL must NOT auto-load ep1 subtitle');
+    assert.strictEqual(otherPage.api.topController.syncActive, false);
+
+    const movie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 2 });
+    const ctx = loadFrameSandbox({ isTop: true, videos: [movie], gmStore, origin: 'https://roshy.tv', pathname: '/watch/ep1' });
+    assert.strictEqual(ctx.api.topController.fileName, 'ep1.srt', 'Same video URL must auto-restore saved subtitle on refresh');
+    assert.strictEqual(ctx.api.topController.syncActive, true);
+
+    // 2. Clicking Clear in drawer wipes memory AND saved cache so refresh stays clean
+    ctx.api.topController.setDrawerOpen(true);
+    assert.strictEqual(ctx.api.topController.ui.clearSubBtn.hidden, false, 'Clear button should be visible when subtitle is loaded');
+    ctx.api.topController.ui.clearSubBtn.dispatchEvent({ type: 'click' });
+    assert.strictEqual(ctx.api.topController.cues.length, 0);
+    assert.strictEqual(ctx.api.topController.syncActive, false);
+    assert.strictEqual(ctx.api.topController.ui.clearSubBtn.hidden, true);
+    assert.strictEqual(ctx.api.loadCachedSubtitle(), null, 'Clear must also wipe cached subtitle so refresh stays clean');
+
+    // 3. Load subtitle in fullscreen -> tap Clear in fullscreen bar -> clears subtitle + cache AND keeps fullscreen CC control alive!
+    ctx.api.topController.setDrawerOpen(false);
+    ctx.api.topController.loadSubtitleText('ep1.srt', '1\n00:00:01,000 --> 00:00:05,000\nHello FS');
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    ctx.doc.fullscreenElement = fsDiv;
+    ctx.doc.dispatchEvent({ type: 'fullscreenchange' });
+    // Expand fullscreen bar
+    ctx.api.overlayState.fsBarEl.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    const row1 = ctx.api.overlayState.fsBarEl.children[0];
+    const fsClearBtn = row1.children.find((b) => b.textContent === 'Clear');
+    assert.ok(fsClearBtn, 'Fullscreen expanded bar should have a Clear button when subtitle is active');
+    fsClearBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+
+    assert.strictEqual(ctx.api.overlayState.active, false, 'Subtitle overlay should stop');
+    assert.strictEqual(ctx.api.topController.cues.length, 0, 'Controller cues should be cleared');
+    assert.strictEqual(ctx.api.loadCachedSubtitle(), null, 'Fullscreen Clear must also wipe cached subtitle');
+    assert.ok(ctx.api.overlayState.fsBarEl && ctx.api.overlayState.fsBarEl.isConnected, 'Fullscreen CC bar must stay alive after clearing subtitle');
+  });
+
+  await test('v1.7.1 suppresses CC pill on non-video apps like Messenger and ignores tracking/captcha iframes', () => {
+    // 1. Messenger with a chat video/iframe must NOT auto-show the floating CC pill
+    const chatVideo = createMockVideo({ width: 220, height: 140, paused: true });
+    const messenger = loadFrameSandbox({ isTop: true, videos: [chatVideo], origin: 'https://www.messenger.com', pathname: '/t/12345' });
+    assert.strictEqual(messenger.api.topController.ui, null, 'Should not mount floating CC pill on Messenger in auto mode');
+
+    // 2. Hidden tracking / recaptcha iframes (even with "sb" in name) must NOT trigger detectPlayerIframes()
+    const tracker = createMockElement('iframe');
+    tracker.isConnected = true;
+    tracker._rect = { width: 0, height: 0, left: 0, top: 0 };
+    tracker.setAttribute('name', 'fb_sb_frame');
+    tracker.setAttribute('src', 'https://www.facebook.com/plugins/chat');
+    const captcha = createMockElement('iframe');
+    captcha.isConnected = true;
+    captcha._rect = { width: 300, height: 250, left: 0, top: 0 };
+    captcha.setAttribute('src', 'https://www.google.com/recaptcha/api2/anchor');
+
+    const blog = loadFrameSandbox({ isTop: true, videos: [], iframes: [tracker, captcha], origin: 'https://news.example' });
+    assert.strictEqual(blog.api.detectPlayerIframes().length, 0, 'Tracking & captcha iframes should be ignored');
+    assert.strictEqual(blog.api.topController.ui, null, 'No CC pill should appear on non-video page');
+  });
+
+  await test('v1.7.2 prevents iframe fullscreen from trapping UI host and clamps floating CC inside Mobile Edge visualViewport', () => {
+    const movie = createMockVideo({ width: 800, height: 450, paused: false });
+    const ctx = loadFrameSandbox({ isTop: true, videos: [movie], origin: 'https://roshy.tv', pathname: '/watch/1' });
+    assert.strictEqual(ctx.api.topController.ui.host.tagName, 'SUB-STREAM-UI', 'Should use non-div custom tag to evade anti-adblock overlay killers');
+
+    // 1. Entering fullscreen on an <iframe> element must NEVER append ui.host or fsBarEl inside the <iframe>!
+    const embedIframe = createMockElement('iframe');
+    embedIframe.isConnected = true;
+    ctx.doc.fullscreenElement = embedIframe;
+    ctx.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.notStrictEqual(ctx.api.topController.ui.host.parentNode, embedIframe, 'UI host must NEVER be moved inside <iframe>');
+    assert.strictEqual(ctx.api.overlayState.fsBarEl, null, 'Top frame must not mount fsBarEl inside <iframe>');
+    assert.strictEqual(ctx.api.topController.ui.pill.hidden, false, 'Floating CC pill must stay alive when <iframe> is fullscreenElement');
+
+    // 2. Mobile Edge wide layout viewport (980px) with 390x740 visualViewport clamps pill inside visible phone screen
+    ctx.doc.fullscreenElement = null;
+    ctx.doc.dispatchEvent({ type: 'fullscreenchange' });
+    ctx.win.innerWidth = 980;
+    ctx.win.innerHeight = 1400;
+    ctx.win.visualViewport = { offsetLeft: 0, offsetTop: 0, width: 390, height: 740 };
+    ctx.api.topController.positionPill();
+    const clampedLeft = parseInt(ctx.api.topController.ui.pill.style.left, 10);
+    const clampedTop = parseInt(ctx.api.topController.ui.pill.style.top, 10);
+    assert.ok(clampedLeft >= 12 && clampedLeft <= 390 - 48, `Expected pill left inside 0..390, got ${clampedLeft}`);
+    assert.ok(clampedTop >= 16 && clampedTop <= 740 - 48 - 64, `Expected pill top above bottom toolbar, got ${clampedTop}`);
+
+    // 3. Reset Pos button unlocks hidden mode and snaps pill back to right 64%
+    ctx.api.topController.setPillMode('hidden');
+    ctx.api.topController.setDrawerOpen(true);
+    assert.strictEqual(ctx.api.topController.ui.pillStatusText.textContent, 'Hidden (mode)');
+    ctx.api.topController.ui.resetPillPosBtn.dispatchEvent({ type: 'click' });
+    assert.strictEqual(ctx.api.topController.settings.pillMode, 'auto');
+    assert.strictEqual(ctx.api.topController.settings.pillTopPct, 64);
+    assert.strictEqual(ctx.api.topController.settings.pillSide, 'right');
+  });
+
+  await test('v1.7.3 keeps floating fullscreen CC on mobile touch, shows Clear only when sub loaded, and relays child iframe 2-finger tap', () => {
+    // 1. Mobile touch device in fullscreen keeps floating CC bar (not hidden in mobile player bar)
+    //    and only shows Clear button when a subtitle is actually loaded!
+    const movie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 2 });
+    const fsDiv = createMockElement('div');
+    fsDiv.isConnected = true;
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    fsDiv.appendChild(jwBar);
+
+    const mobile = loadFrameSandbox({ isTop: true, videos: [movie], origin: 'https://roshy.tv' });
+    mobile.win.matchMedia = () => ({ matches: true }); // coarse pointer = mobile touch
+    mobile.doc.fullscreenElement = fsDiv;
+    mobile.doc.dispatchEvent({ type: 'fullscreenchange' });
+
+    assert.strictEqual(mobile.api.overlayState.fsDockedToPlayer, false, 'Mobile touch should keep floating fullscreen CC bar');
+    assert.ok(mobile.api.overlayState.fsBarEl && mobile.api.overlayState.fsBarEl.isConnected);
+
+    // Expand fullscreen bar WITHOUT subtitle loaded -> NO Clear button
+    mobile.api.overlayState.fsBarEl.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    let row1 = mobile.api.overlayState.fsBarEl.children[0];
+    assert.strictEqual(row1.children.find((b) => b.textContent === 'Clear'), undefined, 'Clear must NOT show when no subtitle is loaded');
+
+    // Load subtitle -> bar stays expanded with Clear button -> tap Clear -> disappears & CC stays visible!
+    mobile.api.topController.loadSubtitleText('ep.srt', '1\n00:00:01,000 --> 00:00:05,000\nLine 1');
+    row1 = mobile.api.overlayState.fsBarEl.children[0];
+    const clearBtn = row1.children.find((b) => b.textContent === 'Clear');
+    assert.ok(clearBtn, 'Clear button must appear in fullscreen when a subtitle is loaded');
+    clearBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(mobile.api.overlayState.active, false);
+    assert.ok(mobile.api.overlayState.fsBarEl && mobile.api.overlayState.fsBarEl.isConnected, 'Floating CC must remain visible after Clear');
+    assert.strictEqual(mobile.api.overlayState.fsBarEl.children[0].children.find((b) => b.textContent === 'Clear'), undefined, 'Clear button must disappear after clearing');
+
+    // 2. 2-finger tap on a non-fullscreen child iframe relays frame:open-drawer to top page!
+    const top = loadFrameSandbox({ isTop: true, videos: [], origin: 'https://roshy.tv' });
+    let childRef = null;
+    const topProxy = { postMessage(data) { top.win._receiveMessage(data, childRef); } };
+    const child = loadFrameSandbox({ isTop: false, videos: [createMockVideo()], topWindow: topProxy, origin: 'https://embed.example' });
+    childRef = { postMessage(data) { child.win._receiveMessage(data, top.win); } };
+
+    child.win._dispatchWindowEvent('touchstart', { touches: [{ clientX: 100, clientY: 120 }, { clientX: 180, clientY: 120 }] });
+    child.win._dispatchWindowEvent('touchend', { touches: [] });
+    assert.strictEqual(top.api.topController.drawerOpen, true, '2-finger tap on embedded iframe should open top drawer');
+  });
+
+  await test('v1.7.4 evades anti-adblock overlay killers, self-heals host, and blocks delayed ghost clicks on backdrop/close', () => {
+    const movie = createMockVideo({ width: 800, height: 450, paused: false });
+    const ctx = loadFrameSandbox({ isTop: true, videos: [movie], origin: 'https://roshy.tv' });
+    const host = ctx.api.topController.ui.host;
+    assert.strictEqual(host.tagName, 'SUB-STREAM-UI');
+    assert.ok(host.style.cssText.includes('position:static'), 'Host should be position:static so anti-adblock scripts ignore it');
+    assert.ok(host.style.cssText.includes('z-index:auto'), 'Host should be z-index:auto so anti-adblock scripts ignore it');
+
+    // Simulate Anti-AdBlocker script hiding or removing our host -> ensureUi/renderUi heals it!
+    host.remove();
+    assert.strictEqual(host.isConnected, false);
+    ctx.api.topController.renderUi();
+    assert.strictEqual(host.isConnected, true, 'Host should auto-reattach if removed by page/userscript');
+
+    // Simulate ghost clicks on backdrop (even 1000ms later without a fresh pointerdown) and immediate closeBtn click
+    ctx.api.topController.setDrawerOpen(true);
+    ctx.api.topController.drawerOpenedAt = Date.now() - 1000;
+    ctx.api.topController.ui.backdrop.dispatchEvent({ type: 'click', target: ctx.api.topController.ui.backdrop });
+    assert.strictEqual(ctx.api.topController.drawerOpen, true, 'Ghost click without pointerdown must not close drawer');
+
+    // Genuine pointerdown + click on backdrop DOES close drawer
+    ctx.api.topController.ui.backdrop.dispatchEvent({ type: 'pointerdown', target: ctx.api.topController.ui.backdrop });
+    ctx.api.topController.ui.backdrop.dispatchEvent({ type: 'click', target: ctx.api.topController.ui.backdrop });
+    assert.strictEqual(ctx.api.topController.drawerOpen, false, 'Real pointerdown + click on backdrop should close drawer');
+  });
+
+  await test('v2.2.0 OpenSubtitles v3 + Cinemeta routing, S/E extraction, and live track loading work without API keys', async () => {
+    const header = USERSCRIPT_SOURCE.match(/\/\/ ==UserScript==[\s\S]*?\/\/ ==\/UserScript==/)[0];
+    assert.ok(header.includes('@connect      strem.io'), 'Must whitelist strem.io for Cinemeta + OpenSubtitles v3');
+    assert.ok(header.includes('@updateURL'), 'Must include @updateURL for 1-click updates');
+    assert.ok(header.includes('@downloadURL'), 'Must include @downloadURL for 1-click updates');
+
+    const { api } = loadFrameSandbox({
+      isTop: true,
+      videos: [],
+      gmXhrHandler(opts) {
+        if (opts.url.includes('v3-cinemeta.strem.io/catalog/movie/top/search=')) {
+          opts.onload({
+            status: 200,
+            responseText: JSON.stringify({
+              metas: [{ id: 'tt1375666', type: 'movie', name: 'Inception', releaseInfo: '2010' }],
+            }),
+          });
+        } else if (opts.url.includes('v3-cinemeta.strem.io/catalog/series/top/search=')) {
+          opts.onload({
+            status: 200,
+            responseText: JSON.stringify({
+              metas: [{ id: 'tt0903747', type: 'series', name: 'Breaking Bad', releaseInfo: '2008–2013' }],
+            }),
+          });
+        } else if (opts.url.includes('opensubtitles-v3.strem.io/subtitles/series/tt0903747%3A1%3A2.json') || opts.url.includes('opensubtitles-v3.strem.io/subtitles/series/tt0903747:1:2.json')) {
+          opts.onload({
+            status: 200,
+            responseText: JSON.stringify({
+              subtitles: [
+                { id: '1', lang: 'spa', url: 'https://subs5.strem.io/es/1.srt' },
+                { id: '2', lang: 'eng', url: 'https://subs5.strem.io/en/2.srt' },
+                { id: '3', lang: 'tgl', url: 'https://subs5.strem.io/tl/3.srt' },
+              ],
+            }),
+          });
+        } else if (opts.url.includes('subs5.strem.io/en/2.srt')) {
+          opts.onload({ status: 200, responseText: '1\n00:00:01,000 --> 00:00:04,000\nYeah science!' });
+        } else {
+          opts.onload({ status: 404, responseText: '' });
+        }
+      },
+    });
+
+    assert.strictEqual(api.detectAutoSearchSource('SSIS-123', 'auto'), 'subtitlecat');
+    assert.strictEqual(api.detectAutoSearchSource('Inception 2010', 'auto'), 'opensubs');
+    assert.strictEqual(api.detectAutoSearchSource('SSIS-123', 'opensubs'), 'opensubs');
+    const se1 = api.extractSeasonEpisode('Breaking Bad S01E02 1080p');
+    assert.strictEqual(se1.season, 1);
+    assert.strictEqual(se1.episode, 2);
+    const se2 = api.extractSeasonEpisode('The Office 2x05');
+    assert.strictEqual(se2.season, 2);
+    assert.strictEqual(se2.episode, 5);
+    const se3 = api.extractSeasonEpisode('Lost Season 3 Episode 11');
+    assert.strictEqual(se3.season, 3);
+    assert.strictEqual(se3.episode, 11);
+    assert.strictEqual(api.cleanMovieSearchQuery('Breaking Bad S01E02 (2008) - YouTube'), 'Breaking Bad');
+
+    const searchRes = await api.runUnifiedSubtitleSearch('Breaking Bad S01E02', 'auto');
+    assert.strictEqual(searchRes.source, 'opensubs');
+    assert.strictEqual(searchRes.results[0].id, 'tt0903747');
+    assert.strictEqual(searchRes.results[0].mediaType, 'series');
+    assert.strictEqual(searchRes.results[0].season, 1);
+    assert.strictEqual(searchRes.results[0].episode, 2);
+
+    const subs = await api.fetchOpenSubtitlesV3('series', 'tt0903747', 1, 2, 'en');
+    assert.ok(subs.picked && subs.picked.lang === 'en');
+    assert.strictEqual(subs.readyTracks.length, 3);
+    const dl = await api.downloadSubtitleCatTrack(subs.picked);
+    assert.strictEqual(dl.cues.length, 1);
+    assert.strictEqual(dl.cues[0].text, 'Yeah science!');
+  });
+
+  await test('v2.2.0 YouTube Native Mode: Shorts guard, json3 captions + tlang translate, live resolution, Hold-to-2x, Resume & Cue Preview', async () => {
+    // 1. Shorts page suppresses floating pill in auto mode
+    const shortsVid = createMockVideo({ width: 390, height: 690, paused: false });
+    const shortsCtx = loadFrameSandbox({ isTop: true, videos: [shortsVid], origin: 'https://www.youtube.com', pathname: '/shorts/abc12345' });
+    assert.strictEqual(shortsCtx.api.isYouTubeHost(), true);
+    assert.strictEqual(shortsCtx.api.isYouTubeShortsPage(), true);
+    shortsCtx.api.topController.renderUi();
+    assert.ok(!shortsCtx.api.topController.ui || shortsCtx.api.topController.ui.pill.hidden === true, 'Floating pill must stay hidden on /shorts/ in auto mode');
+
+    // 2. Watch page json3 parser + tlang URL builder
+    const watchVid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 2, duration: 600 });
+    watchVid.videoWidth = 1920;
+    watchVid.videoHeight = 1080;
+    const ytCtx = loadFrameSandbox({ isTop: true, videos: [watchVid], origin: 'https://www.youtube.com', pathname: '/watch' });
+    const tUrl = ytCtx.api.buildYouTubeTimedTextUrl('https://www.youtube.com/api/timedtext?v=abc123&lang=ja', 'tl');
+    assert.ok(tUrl.includes('fmt=json3') && tUrl.includes('tlang=tl'), 'Timedtext URL should append fmt=json3 and tlang=tl');
+
+    const cues = ytCtx.api.parseYouTubeJson3Cues({
+      events: [
+        { tStartMs: 1000, dDurationMs: 2500, segs: [{ utf8: 'Hello ' }, { utf8: 'world' }] },
+        { tStartMs: 5000, dDurationMs: 3000, segs: [{ utf8: 'Second line' }] },
+      ],
+    });
+    assert.strictEqual(cues.length, 2);
+    assert.strictEqual(cues[0].text, 'Hello world');
+    assert.strictEqual(cues[0].startMs, 1000);
+    assert.strictEqual(cues[0].endMs, 3500);
+
+    // 3. Nearest cue preview + Auto-Resume skipped on YouTube vs saved on movie site
+    const preview = ytCtx.api.getNearestCuePreview(cues, 2000, 0);
+    assert.strictEqual(preview.active, true);
+    assert.strictEqual(preview.cue.text, 'Hello world');
+    ytCtx.api.saveResumeTime(120, 600);
+    assert.strictEqual(ytCtx.api.loadResumeTime(), 0, 'Auto-resume must skip YouTube');
+
+    // 4. Movie site Auto-Resume saves & clears at >=95%
+    const movieCtx = loadFrameSandbox({ isTop: true, videos: [], origin: 'https://movies.example', pathname: '/watch/1' });
+    const lsMap = {};
+    movieCtx.win.localStorage = {
+      getItem: (k) => (k in lsMap ? lsMap[k] : null),
+      setItem: (k, v) => { lsMap[k] = String(v); },
+      removeItem: (k) => { delete lsMap[k]; },
+    };
+    movieCtx.api.saveResumeTime(420, 3600);
+    assert.strictEqual(movieCtx.api.loadResumeTime(), 420);
+    movieCtx.api.saveResumeTime(3500, 3600);
+    assert.strictEqual(movieCtx.api.loadResumeTime(), 0, 'Auto-resume must clear when >=95% watched');
+
+    // 5. Volume Boost safely blocks cross-origin video without CORS attribute so audio never mutes
+    const crossVid = createMockVideo({ width: 1280, height: 720, paused: false });
+    crossVid.src = 'https://cdn.other-host.example/movie.mp4';
+    crossVid.currentSrc = crossVid.src;
+    movieCtx.api.unifiedPlayer.video = crossVid;
+    assert.strictEqual(movieCtx.api.unifiedPlayer.applyVolumeBoost(2, true), false, 'CORS cross-origin video must not attach MediaElementSource');
+    assert.strictEqual(movieCtx.api.unifiedPlayer.applyVolumeBoost(1, true), true, '100% boost always succeeds');
   });
 })();
