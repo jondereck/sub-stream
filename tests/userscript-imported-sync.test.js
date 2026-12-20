@@ -97,6 +97,14 @@ function createMockElement(tagName, doc) {
       child.isConnected = false;
       return child;
     },
+    replaceChildren(...nodes) {
+      for (const c of children.slice()) el.removeChild(c);
+      for (const n of nodes) {
+        if (n == null) continue;
+        if (typeof n === 'string') el.textContent = n;
+        else el.appendChild(n);
+      }
+    },
     remove() {
       if (el.parentNode && el.parentNode.removeChild) {
         el.parentNode.removeChild(el);
@@ -141,6 +149,18 @@ function createMockElement(tagName, doc) {
       return null;
     },
     querySelectorAll(sel) {
+      if (sel.startsWith('.')) {
+        const cls = sel.slice(1);
+        const out = [];
+        const walk = (node) => {
+          for (const c of node.children || []) {
+            if (c.classList && c.classList.contains(cls)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(el);
+        return out;
+      }
       if (sel === 'button, [role="button"]') {
         const out = [];
         const walk = (node) => {
@@ -280,6 +300,12 @@ function loadFrameSandbox({ isTop = true, simulateProxyMismatch = false, videos 
       if (!windowListeners.has(type)) windowListeners.set(type, []);
       windowListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    },
     postMessage(data, _origin) {
       // Simulate delivering message to THIS window
       const evt = { data, source: win._lastSender || null };
@@ -290,7 +316,25 @@ function loadFrameSandbox({ isTop = true, simulateProxyMismatch = false, videos 
       (windowListeners.get('message') || []).forEach((fn) => fn(evt));
     },
     _dispatchWindowEvent(type, evt = {}) {
-      (windowListeners.get(type) || []).forEach((fn) => fn({ type, ...evt }));
+      let stoppedImmediate = false;
+      let stopped = false;
+      let prevented = false;
+      const eventObj = {
+        type,
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+        stopImmediatePropagation() { stoppedImmediate = true; stopped = true; },
+        get defaultPrevented() { return prevented; },
+        get _stopped() { return stopped; },
+        get _stoppedImmediate() { return stoppedImmediate; },
+        ...evt,
+      };
+      const listeners = (windowListeners.get(type) || []).slice();
+      for (const fn of listeners) {
+        if (stoppedImmediate) break;
+        fn(eventObj);
+      }
+      return eventObj;
     },
   };
   win.self = win;
@@ -617,14 +661,17 @@ Second cue`;
     assert.ok(lightInput, 'File input must live in Light DOM for Android Edge');
     assert.strictEqual(lightInput.getAttribute('accept'), null, 'Must omit accept filter so Android shows .srt files');
 
-    // Child iframe entering container fullscreen before subs are loaded still shows CC bar
+    // Child iframe entering container fullscreen with a player control bar docks CC before subs load
     const fsContainer = createMockElement('div');
     fsContainer.isConnected = true;
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    fsContainer.appendChild(jwBar);
     const childVideo = createMockVideo({ width: 800, height: 450, paused: false });
     const child = loadFrameSandbox({ isTop: false, videos: [childVideo], topWindow: { postMessage() {} } });
     child.doc.fullscreenElement = fsContainer;
     child.doc.dispatchEvent({ type: 'fullscreenchange' });
-    assert.ok(child.api.overlayState.fsBarEl, 'Fullscreen CC bar should mount in child iframe even before subs are loaded');
+    assert.ok(child.api.overlayState.fsPlayerBtnEl && child.api.overlayState.fsPlayerBtnEl.isConnected, 'Docked fullscreen CC button should mount in child iframe even before subs are loaded');
   });
 
   await test('v1.3.0 auto-restores saved subtitle on same-page refresh, supports fullscreen size/color controls, and prevents CC ghost-click/vanishing', () => {
@@ -642,15 +689,19 @@ Second cue`;
     assert.strictEqual(refreshed.api.overlayState.textEl.textContent, 'Persisted line!');
     assert.strictEqual(refreshed.api.loadCachedSubtitle().fileName, 'dldss-596.srt');
 
-    // 2. Fullscreen size (A+) and color swatch (#ffe44d) update overlay + dynamic video::cue style
+    // 2. Fullscreen docked CC opens popover with size (A+) and color swatch (#ffe44d) updating overlay + dynamic video::cue style
     const fsDiv = createMockElement('div');
     fsDiv.isConnected = true;
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    fsDiv.appendChild(jwBar);
     refreshed.doc.fullscreenElement = fsDiv;
     refreshed.doc.dispatchEvent({ type: 'fullscreenchange' });
+    assert.ok(refreshed.api.overlayState.fsPlayerBtnEl, 'Docked fullscreen CC button should mount');
+    // Expand popover by clicking docked CC button
+    refreshed.api.overlayState.fsPlayerBtnEl.dispatchEvent({ type: 'click', stopPropagation() {} });
     const fsBar = refreshed.api.overlayState.fsBarEl;
-    assert.ok(fsBar, 'Fullscreen bar should mount');
-    // Expand fullscreen bar by clicking collapsed CC button
-    fsBar.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.ok(fsBar, 'Expanded fullscreen popover should mount');
     assert.strictEqual(fsBar.children.length, 2, 'Expanded fullscreen bar should have 2 rows (timing + size/color)');
     const row2 = fsBar.children[1];
     const startFontSize = refreshed.api.overlayState.settings.fontSize;
@@ -1087,7 +1138,7 @@ Second cue`;
 
     assert.strictEqual(api.overlayState.fsDockedToPlayer, false, 'Must NOT dock into ancestor-hidden bar');
     assert.strictEqual(api.overlayState.fsPlayerBtnEl, null);
-    assert.ok(api.overlayState.fsBarEl && api.overlayState.fsBarEl.isConnected, 'Should fall back to visible floating fullscreen CC bar');
+    assert.strictEqual(api.overlayState.fsBarEl, null, 'v2.4.4+ does not stack floating top-right FS overlay (Unified Player owns CC)');
   });
 
   await test('v1.7.5 auto-restores subtitle on same-page refresh, skips different video URLs, and manual Clear wipes both memory and cache', () => {
@@ -1119,15 +1170,18 @@ Second cue`;
     assert.strictEqual(ctx.api.topController.ui.clearSubBtn.hidden, true);
     assert.strictEqual(ctx.api.loadCachedSubtitle(), null, 'Clear must also wipe cached subtitle so refresh stays clean');
 
-    // 3. Load subtitle in fullscreen -> tap Clear in fullscreen bar -> clears subtitle + cache AND keeps fullscreen CC control alive!
+    // 3. Load subtitle in docked fullscreen -> tap Clear in expanded popover -> clears subtitle + cache AND keeps docked CC alive!
     ctx.api.topController.setDrawerOpen(false);
     ctx.api.topController.loadSubtitleText('ep1.srt', '1\n00:00:01,000 --> 00:00:05,000\nHello FS');
     const fsDiv = createMockElement('div');
     fsDiv.isConnected = true;
+    const jwBar = createMockElement('div');
+    jwBar.classList.add('jw-button-container');
+    fsDiv.appendChild(jwBar);
     ctx.doc.fullscreenElement = fsDiv;
     ctx.doc.dispatchEvent({ type: 'fullscreenchange' });
-    // Expand fullscreen bar
-    ctx.api.overlayState.fsBarEl.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    // Expand fullscreen popover via docked CC button
+    ctx.api.overlayState.fsPlayerBtnEl.dispatchEvent({ type: 'click', stopPropagation() {} });
     const row1 = ctx.api.overlayState.fsBarEl.children[0];
     const fsClearBtn = row1.children.find((b) => b.textContent === 'Clear');
     assert.ok(fsClearBtn, 'Fullscreen expanded bar should have a Clear button when subtitle is active');
@@ -1136,7 +1190,7 @@ Second cue`;
     assert.strictEqual(ctx.api.overlayState.active, false, 'Subtitle overlay should stop');
     assert.strictEqual(ctx.api.topController.cues.length, 0, 'Controller cues should be cleared');
     assert.strictEqual(ctx.api.loadCachedSubtitle(), null, 'Fullscreen Clear must also wipe cached subtitle');
-    assert.ok(ctx.api.overlayState.fsBarEl && ctx.api.overlayState.fsBarEl.isConnected, 'Fullscreen CC bar must stay alive after clearing subtitle');
+    assert.ok(ctx.api.overlayState.fsPlayerBtnEl && ctx.api.overlayState.fsPlayerBtnEl.isConnected, 'Docked CC button must stay alive after clearing subtitle');
   });
 
   await test('v1.7.1 suppresses CC pill on non-video apps like Messenger and ignores tracking/captcha iframes', () => {
@@ -1197,9 +1251,8 @@ Second cue`;
     assert.strictEqual(ctx.api.topController.settings.pillSide, 'right');
   });
 
-  await test('v1.7.3 keeps floating fullscreen CC on mobile touch, shows Clear only when sub loaded, and relays child iframe 2-finger tap', () => {
-    // 1. Mobile touch device in fullscreen keeps floating CC bar (not hidden in mobile player bar)
-    //    and only shows Clear button when a subtitle is actually loaded!
+  await test('v1.7.3 docks fullscreen CC cleanly, shows Clear only when sub loaded, and relays child iframe 2-finger tap', () => {
+    // 1. Docked fullscreen CC shows Clear button ONLY when a subtitle is actually loaded!
     const movie = createMockVideo({ width: 800, height: 450, paused: false, currentTime: 2 });
     const fsDiv = createMockElement('div');
     fsDiv.isConnected = true;
@@ -1212,22 +1265,22 @@ Second cue`;
     mobile.doc.fullscreenElement = fsDiv;
     mobile.doc.dispatchEvent({ type: 'fullscreenchange' });
 
-    assert.strictEqual(mobile.api.overlayState.fsDockedToPlayer, false, 'Mobile touch should keep floating fullscreen CC bar');
-    assert.ok(mobile.api.overlayState.fsBarEl && mobile.api.overlayState.fsBarEl.isConnected);
+    assert.strictEqual(mobile.api.overlayState.fsDockedToPlayer, true, 'Should dock into player bar instead of floating HUD overlap');
+    assert.ok(mobile.api.overlayState.fsPlayerBtnEl && mobile.api.overlayState.fsPlayerBtnEl.isConnected);
 
-    // Expand fullscreen bar WITHOUT subtitle loaded -> NO Clear button
-    mobile.api.overlayState.fsBarEl.children[0].dispatchEvent({ type: 'click', stopPropagation() {} });
+    // Expand popover WITHOUT subtitle loaded -> NO Clear button
+    mobile.api.overlayState.fsPlayerBtnEl.dispatchEvent({ type: 'click', stopPropagation() {} });
     let row1 = mobile.api.overlayState.fsBarEl.children[0];
     assert.strictEqual(row1.children.find((b) => b.textContent === 'Clear'), undefined, 'Clear must NOT show when no subtitle is loaded');
 
-    // Load subtitle -> bar stays expanded with Clear button -> tap Clear -> disappears & CC stays visible!
+    // Load subtitle -> popover shows Clear button -> tap Clear -> disappears & docked CC stays visible!
     mobile.api.topController.loadSubtitleText('ep.srt', '1\n00:00:01,000 --> 00:00:05,000\nLine 1');
     row1 = mobile.api.overlayState.fsBarEl.children[0];
     const clearBtn = row1.children.find((b) => b.textContent === 'Clear');
     assert.ok(clearBtn, 'Clear button must appear in fullscreen when a subtitle is loaded');
     clearBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
     assert.strictEqual(mobile.api.overlayState.active, false);
-    assert.ok(mobile.api.overlayState.fsBarEl && mobile.api.overlayState.fsBarEl.isConnected, 'Floating CC must remain visible after Clear');
+    assert.ok(mobile.api.overlayState.fsPlayerBtnEl && mobile.api.overlayState.fsPlayerBtnEl.isConnected, 'Docked CC must remain visible after Clear');
     assert.strictEqual(mobile.api.overlayState.fsBarEl.children[0].children.find((b) => b.textContent === 'Clear'), undefined, 'Clear button must disappear after clearing');
 
     // 2. 2-finger tap on a non-fullscreen child iframe relays frame:open-drawer to top page!
@@ -1395,5 +1448,293 @@ Second cue`;
     movieCtx.api.unifiedPlayer.video = crossVid;
     assert.strictEqual(movieCtx.api.unifiedPlayer.applyVolumeBoost(2, true), false, 'CORS cross-origin video must not attach MediaElementSource');
     assert.strictEqual(movieCtx.api.unifiedPlayer.applyVolumeBoost(1, true), true, '100% boost always succeeds');
+  });
+
+  await test('v2.5.0 standard full-width fullscreen control bar removes centered dead space and compacts HUD height', () => {
+    const vid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 6, duration: 1385 });
+    const ctx = loadFrameSandbox({ isTop: true, videos: [vid], origin: 'https://www.youtube.com', pathname: '/watch' });
+    ctx.win.innerWidth = 1280;
+    ctx.win.innerHeight = 720;
+    ctx.api.unifiedPlayer.enter(vid, { requestFs: false, titleHint: 'Test Video' });
+    assert.strictEqual(ctx.api.unifiedPlayer.active, true);
+
+    const u = ctx.api.unifiedPlayer.ui;
+    const dock = u.bottomBar.children[1];
+    assert.strictEqual(dock.className, 'ss-up-dock');
+    assert.strictEqual(dock.children.length, 2, 'Dock should split cleanly into left and right clusters');
+    assert.strictEqual(dock.children[0].className, 'ss-up-bar-left');
+    assert.strictEqual(dock.children[1].className, 'ss-up-bar-right');
+
+    // Left cluster starts with Play -> Skip Back -> Skip Fwd -> ... -> Time
+    assert.strictEqual(dock.children[0].children[0], u.playBtn);
+    assert.strictEqual(dock.children[0].children[1], u.backBtn);
+    assert.strictEqual(dock.children[0].children[2], u.fwdBtn);
+
+    // Right cluster ends with Stats -> Settings -> Fullscreen
+    const rightItems = dock.children[1].children;
+    assert.strictEqual(rightItems[0], u.ccBtn);
+    assert.strictEqual(rightItems[1], u.speedBtn);
+    assert.strictEqual(rightItems[2], u.resBtn);
+    assert.strictEqual(rightItems[3], u.statsBtn);
+    assert.strictEqual(rightItems[4], u.settingsBtn);
+    assert.strictEqual(rightItems[5], u.fsBtn);
+
+    // Compact subtitle clearance in landscape (94px instead of old 150px)
+    ctx.api.unifiedPlayer.hudVisible = true;
+    ctx.api.unifiedPlayer.renderSubtitle('Compact clearance check');
+    assert.strictEqual(u.subsBox.style.bottom, '94px', 'Landscape HUD subtitle clearance should be compact (94px)');
+
+    // Stylesheet uses full-width space-between dock without bulky centered frosted box
+    const styleEl = ctx.api.unifiedPlayer.shadow.children.find((c) => c.tagName === 'STYLE');
+    assert.ok(styleEl && styleEl.textContent.includes('justify-content: space-between'), 'Dock CSS must use space-between');
+    ctx.api.unifiedPlayer.exit({ skipExitFullscreen: true });
+  });
+
+  await test('v2.5.0 priority F shortcut launches/exits Sub Stream and blocks site F listeners while respecting inputs & Ctrl+F', () => {
+    assert.ok(USERSCRIPT_SOURCE.includes('@run-at       document-start'), 'Header must use @run-at document-start for top shortcut priority');
+
+    // 1. Top frame (YouTube watch page): site registers its own F listener AFTER userscript -> must be bypassed!
+    const vid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 10, duration: 600 });
+    const yt = loadFrameSandbox({ isTop: true, videos: [vid], origin: 'https://www.youtube.com', pathname: '/watch' });
+    let siteKeyDownCount = 0;
+    let siteKeyUpCount = 0;
+    yt.win.addEventListener('keydown', (e) => { if (String(e.key).toLowerCase() === 'f') siteKeyDownCount += 1; });
+    yt.win.addEventListener('keyup', (e) => { if (String(e.key).toLowerCase() === 'f') siteKeyUpCount += 1; });
+
+    // Press F -> launches Sub Stream Unified Player & blocks YouTube's listener completely
+    const downEvt = yt.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: yt.doc.body });
+    const upEvt = yt.win._dispatchWindowEvent('keyup', { key: 'f', code: 'KeyF', target: yt.doc.body });
+    assert.strictEqual(downEvt.defaultPrevented, true, 'F keydown must call preventDefault()');
+    assert.strictEqual(downEvt._stoppedImmediate, true, 'F keydown must call stopImmediatePropagation()');
+    assert.strictEqual(upEvt._stoppedImmediate, true, 'Matching F keyup must also be suppressed');
+    assert.strictEqual(siteKeyDownCount, 0, 'Site F keydown handler must NEVER run');
+    assert.strictEqual(siteKeyUpCount, 0, 'Site F keyup handler must NEVER run');
+    assert.strictEqual(yt.api.unifiedPlayer.active, true, 'Pressing F must launch Sub Stream Unified Player');
+
+    // Typing F inside our own search input (closed shadow root) must NOT exit Unified Player!
+    const searchInput = yt.api.unifiedPlayer.ui.ccSearchInput;
+    yt.api.unifiedPlayer.shadow.activeElement = searchInput;
+    yt.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: yt.api.unifiedPlayer.stageHost });
+    assert.strictEqual(yt.api.unifiedPlayer.active, true, 'Typing F inside Sub Stream search input must not close player');
+    yt.api.unifiedPlayer.shadow.activeElement = null;
+
+    // Pressing F again -> cleanly exits Sub Stream Unified Player & still blocks YouTube's listener
+    yt.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: yt.doc.body });
+    yt.win._dispatchWindowEvent('keyup', { key: 'f', code: 'KeyF', target: yt.doc.body });
+    assert.strictEqual(yt.api.unifiedPlayer.active, false, 'Second F press must exit Sub Stream Unified Player');
+    assert.strictEqual(siteKeyDownCount, 0, 'Site F listener must stay bypassed on exit press too');
+
+    // 2. Ctrl+F (browser Find) and typing inside page <input> must pass through untouched!
+    const ctrlF = yt.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, target: yt.doc.body });
+    assert.strictEqual(ctrlF.defaultPrevented, false, 'Ctrl+F must NOT be hijacked');
+    assert.strictEqual(yt.api.unifiedPlayer.active, false);
+
+    const inputEl = createMockElement('input');
+    const inputF = yt.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: inputEl });
+    assert.strictEqual(inputF.defaultPrevented, false, 'Typing F inside <input> must NOT be hijacked');
+    assert.strictEqual(yt.api.unifiedPlayer.active, false);
+
+    // 3. YouTube Shorts, Messenger, and zero-video pages must NOT hijack F
+    const shorts = loadFrameSandbox({ isTop: true, videos: [createMockVideo()], origin: 'https://www.youtube.com', pathname: '/shorts/xyz' });
+    const shortsEvt = shorts.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: shorts.doc.body });
+    assert.strictEqual(shortsEvt.defaultPrevented, false, 'YouTube Shorts must not hijack F');
+    assert.strictEqual(shorts.api.unifiedPlayer.active, false);
+
+    const messenger = loadFrameSandbox({ isTop: true, videos: [createMockVideo()], origin: 'https://www.messenger.com', pathname: '/t/1' });
+    const msgEvt = messenger.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: messenger.doc.body });
+    assert.strictEqual(msgEvt.defaultPrevented, false, 'Messenger must not hijack F');
+
+    const article = loadFrameSandbox({ isTop: true, videos: [], origin: 'https://news.example', pathname: '/post/1' });
+    const artEvt = article.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: article.doc.body });
+    assert.strictEqual(artEvt.defaultPrevented, false, 'Zero-video pages must not hijack F');
+
+    // 4. Child iframe video (e.g. focused vloe.tv JWPlayer iframe): F launches Sub Stream & blocks iframe player listener
+    const iframeVid = createMockVideo({ width: 800, height: 450, paused: false });
+    const child = loadFrameSandbox({ isTop: false, videos: [iframeVid], topWindow: { postMessage() {} }, origin: 'https://vloe.tv' });
+    let jwCalls = 0;
+    child.win.addEventListener('keydown', () => { jwCalls += 1; });
+    child.win._dispatchWindowEvent('keydown', { key: 'f', code: 'KeyF', target: child.doc.body });
+    assert.strictEqual(jwCalls, 0, 'Child iframe player F listener must be bypassed');
+    assert.strictEqual(child.api.unifiedPlayer.active, true, 'Pressing F in focused video iframe must launch Sub Stream');
+    child.api.unifiedPlayer.exit({ skipExitFullscreen: true });
+  });
+
+  await test('v2.6.0 fixes Spacebar keyup leak, revamps popovers (4x2 offset grid, compact Speed/Quality, 3-tab Settings), and adds 0-9/< / > shortcuts', () => {
+    const vid = createMockVideo({ width: 1280, height: 720, paused: true, currentTime: 20, duration: 1000 });
+    vid.play = () => { vid.paused = false; return Promise.resolve(); };
+    vid.pause = () => { vid.paused = true; };
+
+    const ctx = loadFrameSandbox({ isTop: true, videos: [vid], origin: 'https://www.youtube.com', pathname: '/watch' });
+    let ytSpaceCalls = 0;
+    ctx.win.addEventListener('keydown', (e) => { if (e.key === ' ' || e.code === 'Space') ytSpaceCalls += 1; });
+    ctx.win.addEventListener('keyup', (e) => { if (e.key === ' ' || e.code === 'Space') ytSpaceCalls += 1; });
+
+    ctx.api.unifiedPlayer.enter(vid, { requestFs: false, titleHint: 'Spacebar Test' });
+    assert.strictEqual(vid.paused, true);
+
+    // 1. Spacebar keydown unpauses, keyup is suppressed, and YouTube never sees keydown or keyup!
+    const spDown = ctx.win._dispatchWindowEvent('keydown', { key: ' ', code: 'Space', target: ctx.doc.body });
+    const spUp = ctx.win._dispatchWindowEvent('keyup', { key: ' ', code: 'Space', target: ctx.doc.body });
+    assert.strictEqual(vid.paused, false, 'Space keydown must unpause video');
+    assert.strictEqual(spDown._stoppedImmediate, true, 'Space keydown must stopImmediatePropagation');
+    assert.strictEqual(spUp._stoppedImmediate, true, 'Space keyup must be suppressed so video stays unpaused');
+    assert.strictEqual(ytSpaceCalls, 0, 'Site Spacebar listeners must never fire');
+
+    // Held-down Spacebar repeat must NOT double-toggle back to paused
+    ctx.win._dispatchWindowEvent('keydown', { key: ' ', code: 'Space', repeat: true, target: ctx.doc.body });
+    assert.strictEqual(vid.paused, false, 'Repeat Spacebar keydown must not re-pause');
+
+    // 2. 0-9 percentage jump & < / > speed step shortcuts
+    ctx.win._dispatchWindowEvent('keydown', { key: '5', code: 'Digit5', target: ctx.doc.body });
+    assert.strictEqual(vid.currentTime, 500, 'Pressing 5 should jump to 50% (500s)');
+    ctx.win._dispatchWindowEvent('keydown', { key: '>', shiftKey: true, code: 'Period', target: ctx.doc.body });
+    assert.strictEqual(ctx.api.unifiedPlayer.settings.playerSpeed, 1.25, 'Pressing > should step speed up to 1.25x');
+    ctx.win._dispatchWindowEvent('keydown', { key: '<', shiftKey: true, code: 'Comma', target: ctx.doc.body });
+    assert.strictEqual(ctx.api.unifiedPlayer.settings.playerSpeed, 1, 'Pressing < should step speed back to 1x');
+
+    // 3. Revamped Popovers: Subtitles 4x2 offset grid, compact Speed/Quality, 3-tab Settings
+    const u = ctx.api.unifiedPlayer.ui;
+    assert.strictEqual(u.ccDelayButtons.length, 8, 'Timing Offset should be a symmetric 4x2 grid (8 buttons)');
+    u.speedBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(ctx.api.unifiedPlayer.panelTab, 'speed');
+    assert.strictEqual(u.ccPanel.classList.contains('compact'), true, 'Speed popover should use compact width');
+
+    u.settingsBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(ctx.api.unifiedPlayer.panelTab, 'settings');
+    assert.strictEqual(u.stTabCaptions.hidden, false);
+    assert.strictEqual(u.stTabPlayback.hidden, true);
+    u.stTabButtons[1].dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(u.stTabCaptions.hidden, true);
+    assert.strictEqual(u.stTabPlayback.hidden, false, 'Clicking Playback tab should switch in place');
+
+    ctx.api.unifiedPlayer.exit({ skipExitFullscreen: true });
+  });
+
+  await test('v2.6.1 auto-loads English subtitle by default when available and respects On/Off toggle', () => {
+    // 1. autoLoadSub defaults to true
+    const def = loadFrameSandbox({ isTop: true, videos: [] });
+    assert.strictEqual(def.api.loadSettings().autoLoadSub, true, 'autoLoadSub should default to true');
+
+    // 2. Non-YouTube HTML5 <video> with English textTrack auto-enables it when autoLoadSub is On
+    const vid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 5, duration: 600 });
+    const jaTrack = { kind: 'subtitles', language: 'ja', label: 'Japanese', mode: 'disabled' };
+    const enTrack = { kind: 'subtitles', language: 'en', label: 'English', mode: 'disabled' };
+    vid.textTracks = [jaTrack, enTrack];
+
+    const site = loadFrameSandbox({ isTop: true, videos: [vid], origin: 'https://roshy.tv', pathname: '/watch/1' });
+    site.api.unifiedPlayer.enter(vid, { requestFs: false });
+    assert.strictEqual(enTrack.mode, 'showing', 'English <track> should auto-enable when autoLoadSub is On');
+    assert.strictEqual(jaTrack.mode, 'disabled');
+
+    // 3. Toggle Off in Settings -> Captions -> updates setting and skips auto-load on next enter
+    const u = site.api.unifiedPlayer.ui;
+    const offBtn = u.stAutoLoadSubButtons[1];
+    offBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(site.api.loadSettings().autoLoadSub, false, 'Clicking Off must persist autoLoadSub: false');
+    site.api.unifiedPlayer.exit({ skipExitFullscreen: true });
+
+    enTrack.mode = 'disabled';
+    site.api.unifiedPlayer.enter(vid, { requestFs: false });
+    assert.strictEqual(enTrack.mode, 'disabled', 'Must NOT auto-load when autoLoadSub is Off');
+    site.api.unifiedPlayer.exit({ skipExitFullscreen: true });
+
+    // 4. YouTube json3 rolling/overlapping cues must clamp & deduplicate so text never stacks 2x
+    const rolling = site.api.parseYouTubeJson3Cues({
+      events: [
+        { tStartMs: 1000, dDurationMs: 5000, segs: [{ utf8: 'it wouldn\'t be Mario Kart' }] },
+        { tStartMs: 1020, dDurationMs: 5000, segs: [{ utf8: 'it wouldn\'t be Mario Kart\nin real life' }] },
+        { tStartMs: 2500, dDurationMs: 4000, segs: [{ utf8: 'if we didn\'t have mystery boxes.' }] },
+      ],
+    });
+    assert.strictEqual(rolling.length, 2, 'Near-simultaneous prefix cue should be deduplicated');
+    assert.strictEqual(rolling[0].endMs, 2500, 'First cue endMs must clamp to next cue startMs');
+    const activeAt3s = site.api.getActiveSubtitle(rolling, 3000, 0);
+    assert.strictEqual(activeAt3s.text, 'if we didn\'t have mystery boxes.', 'Only one cue should be active at 3.0s');
+
+    // 5. YouTube DOM mirror must deduplicate duplicate .caption-window / .ytp-caption-segment nodes
+    const ytWin1 = createMockElement('div');
+    ytWin1.classList.add('caption-window');
+    const seg1a = createMockElement('span'); seg1a.classList.add('ytp-caption-segment'); seg1a.textContent = "it wouldn't be Mario Kart";
+    const seg1b = createMockElement('span'); seg1b.classList.add('ytp-caption-segment'); seg1b.textContent = 'in real life';
+    const seg1c = createMockElement('span'); seg1c.classList.add('ytp-caption-segment'); seg1c.textContent = "if we didn't have mystery boxes.";
+    ytWin1.appendChild(seg1a); ytWin1.appendChild(seg1b); ytWin1.appendChild(seg1c);
+
+    const ytWin2 = createMockElement('div');
+    ytWin2.classList.add('caption-window');
+    const seg2a = createMockElement('span'); seg2a.classList.add('ytp-caption-segment'); seg2a.textContent = "it wouldn't be Mario Kart";
+    const seg2b = createMockElement('span'); seg2b.classList.add('ytp-caption-segment'); seg2b.textContent = 'in real life';
+    const seg2c = createMockElement('span'); seg2c.classList.add('ytp-caption-segment'); seg2c.textContent = "if we didn't have mystery boxes.";
+    ytWin2.appendChild(seg2a); ytWin2.appendChild(seg2b); ytWin2.appendChild(seg2c);
+
+    const ytContainer = createMockElement('div');
+    ytContainer.classList.add('ytp-caption-window-container');
+    ytContainer.appendChild(ytWin1);
+    ytContainer.appendChild(ytWin2);
+    const mockYtDoc = {
+      querySelector: (s) => (s === '.ytp-caption-window-container' ? ytContainer : null),
+    };
+    const mirrored = site.api.readYouTubeDomCaptionText(mockYtDoc);
+    assert.strictEqual(
+      mirrored,
+      "it wouldn't be Mario Kart\nin real life\nif we didn't have mystery boxes.",
+      'Duplicate DOM caption windows must collapse into one clean block'
+    );
+  });
+
+  await test('v2.7.0 Statistics popover collects real video telemetry, info hash, and toggles via Stats button and I shortcut', () => {
+    const hash = '682a9af6741245f2ae95768a86ae3b53e0fdaaef';
+    const v = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 25, duration: 100 });
+    v.videoWidth = 1920;
+    v.videoHeight = 1080;
+    v.currentSrc = `https://cdn.example.com/torrent/${hash}/video.mp4`;
+    v.buffered = {
+      length: 1,
+      start: (i) => (i === 0 ? 0 : 0),
+      end: (i) => (i === 0 ? 45 : 0),
+    };
+    v.getVideoPlaybackQuality = () => ({ totalVideoFrames: 1000, droppedVideoFrames: 3 });
+
+    const site = loadFrameSandbox({
+      isTop: true,
+      videos: [v],
+      origin: 'https://watch.example.com',
+      pathname: `/stream/${hash}`,
+    });
+
+    const stats = site.api.collectVideoStats(site.doc, v);
+    assert.strictEqual(stats.qualityText, '1080p', 'Quality label should resolve from 1920x1080 videoWidth/Height');
+    assert.strictEqual(stats.dimsText, '1920×1080', 'Dimensions should format with multiplication sign');
+    assert.strictEqual(stats.droppedText, '3 / 1000 drop', 'Dropped frames should report dropped / total frames');
+    assert.strictEqual(stats.bufferedText, '45.0 %', 'Buffered percentage should compute 45/100');
+    assert.strictEqual(stats.bufferAheadText, '+20s ahead', 'Buffer ahead should format remaining buffered seconds');
+    assert.strictEqual(stats.infoHash, hash, '40-char hex info hash should be extracted from currentSrc');
+    assert.strictEqual(stats.sourceLabel, 'Info hash', 'Source label should switch to Info hash when hash is found');
+    assert.strictEqual(stats.sourceValue, hash, 'Source value should hold the extracted info hash');
+
+    const up = site.api.unifiedPlayer;
+    up.enter(v, { requestFs: false, titleHint: 'Telemetry Test' });
+    assert.strictEqual(up.active, true);
+    assert.ok(up.ui.statsBtn, 'Unified player dock should include Stats button');
+    assert.ok(up.ui.statsSection, 'Unified player panel should include statsSection');
+
+    // Open Statistics popover directly with Stats button
+    up.ccOpen = false;
+    up.panelTab = 'subs';
+    up.ui.statsBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(up.ccOpen, true, 'Clicking Stats button should open popover');
+    assert.strictEqual(up.panelTab, 'stats', 'Clicking Stats button should switch panelTab to stats');
+    assert.strictEqual(up.ui.panelTitle.textContent, 'Statistics', 'Popover title should say Statistics');
+    assert.strictEqual(up.ui.statsCol1Val.textContent, '1080p', 'Stats cell 1 should display 1080p');
+    assert.strictEqual(up.ui.statsCol3Val.textContent, '45.0 %', 'Stats cell 3 should display 45.0 % buffered');
+    assert.strictEqual(up.ui.statsSrcLbl.textContent, 'Info hash', 'Stats source label should show Info hash');
+    assert.strictEqual(up.ui.statsSrcVal.textContent, hash, 'Stats source text should display extracted info hash');
+
+    // Pressing I key while fullscreen closes Stats popover, then re-opens it
+    site.win._dispatchWindowEvent('keydown', { key: 'i', code: 'KeyI', target: site.doc.body });
+    assert.strictEqual(up.ccOpen, false, 'Pressing I while Stats open should close the popover');
+    site.win._dispatchWindowEvent('keydown', { key: 'i', code: 'KeyI', target: site.doc.body });
+    assert.strictEqual(up.ccOpen, true, 'Pressing I while closed should open the Statistics popover');
+    assert.strictEqual(up.panelTab, 'stats', 'Pressing I should open Statistics tab');
+    up.exit({ skipExitFullscreen: true });
   });
 })();

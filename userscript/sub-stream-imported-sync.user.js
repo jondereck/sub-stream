@@ -1,15 +1,15 @@
 // ==UserScript==
 // @name         Sub Stream — Imported Subtitle Sync
 // @namespace    jondereck.sub-stream
-// @version      2.2.0
-// @description  Unified HTML5 video takeover player for YouTube & streaming sites: native YouTube captions + EN/FIL translate, free OpenSubtitles v3 Movies/TV & Subtitle Cat search, live resolution switcher, Hold-to-2x, auto-resume & volume boost.
+// @version      2.7.0
+// @description  Unified HTML5 video takeover player for YouTube & streaming sites: standard full-width fullscreen controls, Stremio-style stream Statistics card, Auto-Load English captions, priority F & Spacebar shortcuts, live resolution & speed menus, Hold-to-2x, auto-resume, volume boost, portrait/landscape & adaptive subs.
 // @author       Jon
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23071412%22%2F%3E%3Cpath%20d%3D%22M23%2018v28l24-14z%22%20fill%3D%22%2335df86%22%2F%3E%3Crect%20x%3D%2216%22%20y%3D%2250%22%20width%3D%2232%22%20height%3D%224%22%20rx%3D%222%22%20fill%3D%22%237ce8ff%22%2F%3E%3C%2Fsvg%3E
 // @updateURL    https://raw.githubusercontent.com/jondereck/sub-stream/main/userscript/sub-stream-imported-sync.user.js
 // @downloadURL  https://raw.githubusercontent.com/jondereck/sub-stream/main/userscript/sub-stream-imported-sync.user.js
 // @match        http://*/*
 // @match        https://*/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
@@ -18,6 +18,8 @@
 // @connect      www.subtitlecat.com
 // @connect      subtitlecat.com
 // @connect      strem.io
+// @connect      opensubtitles.org
+// @connect      dl.opensubtitles.org
 // ==/UserScript==
 
 (function () {
@@ -30,7 +32,7 @@
   // =========================================================================
   // Constants & Configuration
   // =========================================================================
-  const VERSION = '2.2.0';
+  const VERSION = '2.7.0';
   const SUBTITLE_CAT_BASE = 'https://www.subtitlecat.com';
   const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
   const OPENSUBS_V3_BASE = 'https://opensubtitles-v3.strem.io';
@@ -38,6 +40,8 @@
   const SEARCH_LANGS = new Set(['en', 'tl', 'orig']);
   const SEARCH_SOURCES = new Set(['auto', 'opensubs', 'subtitlecat']);
   const VOLUME_BOOSTS = new Set([1, 1.5, 2]);
+  const SEEK_STEPS = new Set([5, 10, 15, 30]);
+  const SCREEN_ORIENTATIONS = new Set(['landscape', 'portrait']);
   const PROTOCOL_KEY = '__subStreamImportedSync';
   const SETTINGS_KEY = 'substream.imported.settings.v1';
   const LAST_SUB_KEY = 'substream.imported.lastSub.v1';
@@ -116,16 +120,58 @@
     }
   }
 
+  function isPortraitViewport() {
+    try {
+      return Number(window.innerHeight || 0) >= Number(window.innerWidth || 0);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function adaptiveDisplayFontSize(baseFont, options = {}) {
+    const base = Math.round(clamp(baseFont, MIN_FONT_SIZE, MAX_FONT_SIZE, defaultFontSize()));
+    const forceLand = Boolean(options.forceLandscape);
+    const forcePort = Boolean(options.forcePortrait);
+    const w = Number(window.innerWidth) || 390;
+    const h = Number(window.innerHeight) || 844;
+    const short = Math.min(w, h) || 390;
+
+    // CSS force-landscape: phone held upright, shell rotated 90°.
+    // Usable video "height" is the phone short side — scale like a tight phone HUD.
+    if (forceLand) {
+      const scale = short <= 360 ? 0.48 : short <= 400 ? 0.52 : short <= 480 ? 0.58 : 0.64;
+      return Math.round(clamp(base * scale, 12, 20, 14));
+    }
+    if (forcePort) {
+      const scale = short <= 360 ? 0.55 : short <= 400 ? 0.6 : 0.68;
+      return Math.round(clamp(base * scale, 12, 22, 15));
+    }
+
+    const portraitUi = Boolean(options.preferPortrait || isPortraitViewport());
+    if (!portraitUi) {
+      // True OS landscape on a phone (short side ≈ height).
+      if (short <= 500) {
+        const scale = short <= 360 ? 0.52 : short <= 420 ? 0.58 : 0.68;
+        return Math.round(clamp(base * scale, 12, 22, 14));
+      }
+      return base;
+    }
+    const scale = short <= 360 ? 0.55 : short <= 400 ? 0.62 : short <= 480 ? 0.7 : 0.78;
+    return Math.round(clamp(base * scale, 12, 26, 16));
+  }
+
   function defaultSettings() {
     return {
       settingsRev: 2,
       fontSize: defaultFontSize(),
-      textColor: '#ffffff',
+      textColor: '#ffe44d',
       position: 'bottom',
       backdrop: 'transparent', // 'transparent' (subtle shadow, no box) | 'box'
-      gesturesEnabled: true,   // Fullscreen swipe brightness/volume + horizontal scrub + double-tap 10s
+      gesturesEnabled: true,   // Fullscreen swipe brightness/volume + horizontal scrub + double-tap seek
       searchLang: 'en',        // 'en' | 'tl' | 'orig'
       searchSource: 'auto',    // 'auto' | 'opensubs' | 'subtitlecat'
+      autoSelectBestSub: true, // auto-download best matching track when available
+      seekStepS: 10,           // skip back/forward seconds (buttons, arrows, double-tap)
       delayMs: 0,
       pillMode: 'auto', // 'auto' | 'always' | 'hidden'
       pillHidden: false, // backward compatibility with v1.0
@@ -135,7 +181,18 @@
       playerSpeed: 1,
       volumeBoost: 1, // 1 | 1.5 | 2
       autoTakeoverFullscreen: false,
+      autoLoadSub: true,
     };
+  }
+
+  function getSeekStepS(settings) {
+    const n = Math.round(Number((settings || {}).seekStepS));
+    return SEEK_STEPS.has(n) ? n : 10;
+  }
+
+  function shouldAutoSelectBestSub(settings) {
+    const s = settings || overlayState.settings || loadSettings();
+    return s.autoSelectBestSub !== false;
   }
 
   function currentPageKey() {
@@ -319,6 +376,10 @@
       gesturesEnabled: typeof src.gesturesEnabled === 'boolean' ? src.gesturesEnabled : base.gesturesEnabled,
       searchLang: SEARCH_LANGS.has(src.searchLang) ? src.searchLang : base.searchLang,
       searchSource: SEARCH_SOURCES.has(src.searchSource) ? src.searchSource : base.searchSource,
+      autoSelectBestSub: typeof src.autoSelectBestSub === 'boolean'
+        ? src.autoSelectBestSub
+        : base.autoSelectBestSub,
+      seekStepS: getSeekStepS({ seekStepS: src.seekStepS != null ? src.seekStepS : base.seekStepS }),
       delayMs: Math.round(clamp(src.delayMs, MIN_DELAY_MS, MAX_DELAY_MS, base.delayMs)),
       pillMode,
       pillHidden: pillMode === 'hidden',
@@ -330,6 +391,9 @@
       autoTakeoverFullscreen: typeof src.autoTakeoverFullscreen === 'boolean'
         ? src.autoTakeoverFullscreen
         : base.autoTakeoverFullscreen,
+      autoLoadSub: typeof src.autoLoadSub === 'boolean'
+        ? src.autoLoadSub
+        : base.autoLoadSub,
     };
   }
 
@@ -1294,7 +1358,26 @@
       });
     }
     cues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
-    return cues;
+    // Deduplicate & clamp overlapping YouTube rolling/ASR cues so the same line never stacks 2x-4x.
+    const cleaned = [];
+    for (let i = 0; i < cues.length; i += 1) {
+      const cur = cues[i];
+      const prev = cleaned[cleaned.length - 1];
+      if (prev && Math.abs(cur.startMs - prev.startMs) <= 80) {
+        if (cur.text === prev.text || cur.text.includes(prev.text)) {
+          cleaned[cleaned.length - 1] = cur;
+          continue;
+        }
+        if (prev.text.includes(cur.text)) continue;
+      }
+      cleaned.push(cur);
+    }
+    for (let i = 0; i < cleaned.length - 1; i += 1) {
+      if (cleaned[i].endMs > cleaned[i + 1].startMs) {
+        cleaned[i].endMs = cleaned[i + 1].startMs;
+      }
+    }
+    return cleaned.filter((c) => c.endMs > c.startMs);
   }
 
   function buildYouTubeTimedTextUrl(baseUrl, tlang = '') {
@@ -1351,21 +1434,71 @@
     };
   }
 
+  function dedupeSubtitleText(rawText) {
+    const clean = String(rawText || '').replace(/\r\n?/g, '\n').trim();
+    if (!clean) return '';
+    // Split into lines and collapse consecutive duplicate blocks or duplicate lines
+    const rawLines = clean.split('\n').map((l) => l.trim());
+    const out = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      const line = rawLines[i];
+      if (!line) {
+        if (out.length && out[out.length - 1] !== '') out.push('');
+        continue;
+      }
+      // If adding this line would repeat the exact non-empty lines seen already in a repeated block, skip it
+      const nonEmpty = out.filter(Boolean);
+      if (nonEmpty.includes(line)) continue;
+      out.push(line);
+    }
+    while (out.length && out[out.length - 1] === '') out.pop();
+    return out.join('\n').trim();
+  }
+
   function readYouTubeDomCaptionText(doc = document) {
     try {
       const pageDoc = (RAW_WINDOW && RAW_WINDOW.document) || doc;
       const container = pageDoc && pageDoc.querySelector ? pageDoc.querySelector('.ytp-caption-window-container') : null;
       if (!container) return '';
-      const segs = container.querySelectorAll('.ytp-caption-segment');
-      if (segs && segs.length) {
-        const lines = [];
-        for (let i = 0; i < segs.length; i += 1) {
-          const txt = String(segs[i].textContent || '').trim();
-          if (txt) lines.push(txt);
-        }
-        return lines.join('\n').trim();
+
+      // Prefer active, visible caption window(s) instead of mixing offscreen/duplicate aria windows
+      let windows = container.querySelectorAll ? Array.from(container.querySelectorAll('.caption-window')) : [];
+      if (windows.length > 1 && pageDoc.defaultView && typeof pageDoc.defaultView.getComputedStyle === 'function') {
+        const visibleWins = windows.filter((w) => {
+          try {
+            const st = pageDoc.defaultView.getComputedStyle(w);
+            return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || 1) > 0;
+          } catch (_) {
+            return true;
+          }
+        });
+        if (visibleWins.length) windows = visibleWins;
       }
-      return String(container.textContent || '').trim();
+
+      const extractFromRoot = (root) => {
+        const segs = root && root.querySelectorAll ? root.querySelectorAll('.ytp-caption-segment') : null;
+        if (segs && segs.length) {
+          const lines = [];
+          for (let i = 0; i < segs.length; i += 1) {
+            const txt = String(segs[i].textContent || '').trim();
+            if (txt) lines.push(txt);
+          }
+          return dedupeSubtitleText(lines.join('\n'));
+        }
+        return dedupeSubtitleText(root ? root.textContent : '');
+      };
+
+      if (windows.length) {
+        // When multiple windows exist simultaneously, keep unique text blocks only (newest/non-empty first)
+        const blocks = [];
+        for (let i = 0; i < windows.length; i += 1) {
+          const txt = extractFromRoot(windows[i]);
+          if (txt && !blocks.includes(txt)) blocks.push(txt);
+        }
+        return dedupeSubtitleText(blocks.join('\n'));
+      }
+
+      return extractFromRoot(container);
     } catch (_) {
       return '';
     }
@@ -2221,8 +2354,61 @@
       svg.appendChild(make('rect', { x: 3, y: 5, width: 18, height: 14, rx: 2 }));
       svg.appendChild(make('polyline', { points: '8 9 11 9 11 12' }));
       svg.appendChild(make('polyline', { points: '16 15 13 15 13 12' }));
+    } else if (name === 'rotate') {
+      svg.appendChild(make('polyline', { points: '23 4 23 10 17 10' }));
+      svg.appendChild(make('path', { d: 'M20.49 15a9 9 0 1 1-2.12-9.36L23 10' }));
+    } else if (name === 'gear') {
+      svg.appendChild(make('circle', { cx: 12, cy: 12, r: 3 }));
+      svg.appendChild(make('path', { d: 'M12 2.5v3M12 18.5v3M4.4 4.4l2.1 2.1M17.5 17.5l2.1 2.1M2.5 12h3M18.5 12h3M4.4 19.6l2.1-2.1M17.5 6.5l2.1-2.1' }));
+      svg.appendChild(make('circle', { cx: 12, cy: 12, r: 6.6 }));
+    } else if (name === 'orient') {
+      svg.appendChild(make('rect', { x: 3, y: 9, width: 13, height: 10, rx: 2 }));
+      svg.appendChild(make('path', { d: 'M10 5.5h4.5A4.5 4.5 0 0 1 19 10v1' }));
+      svg.appendChild(make('polyline', { points: '16.8 8.8 19 11 21.2 8.8' }));
+    } else if (name === 'sliders') {
+      svg.appendChild(make('line', { x1: 4, y1: 21, x2: 4, y2: 14 }));
+      svg.appendChild(make('line', { x1: 4, y1: 10, x2: 4, y2: 3 }));
+      svg.appendChild(make('line', { x1: 12, y1: 21, x2: 12, y2: 12 }));
+      svg.appendChild(make('line', { x1: 12, y1: 8, x2: 12, y2: 3 }));
+      svg.appendChild(make('line', { x1: 20, y1: 21, x2: 20, y2: 16 }));
+      svg.appendChild(make('line', { x1: 20, y1: 12, x2: 20, y2: 3 }));
+      svg.appendChild(make('line', { x1: 1, y1: 14, x2: 7, y2: 14 }));
+      svg.appendChild(make('line', { x1: 9, y1: 8, x2: 15, y2: 8 }));
+      svg.appendChild(make('line', { x1: 17, y1: 16, x2: 23, y2: 16 }));
+    } else if (name === 'monitor') {
+      svg.appendChild(make('rect', { x: 2, y: 3, width: 20, height: 14, rx: 2 }));
+      svg.appendChild(make('line', { x1: 8, y1: 21, x2: 16, y2: 21 }));
+      svg.appendChild(make('line', { x1: 12, y1: 17, x2: 12, y2: 21 }));
+    } else if (name === 'prev') {
+      svg.appendChild(make('polygon', { points: '19 20 9 12 19 4 19 20', fill: 'currentColor', stroke: 'none' }));
+      svg.appendChild(make('line', { x1: 5, y1: 19, x2: 5, y2: 5 }));
+    } else if (name === 'next') {
+      svg.appendChild(make('polygon', { points: '5 4 15 12 5 20 5 4', fill: 'currentColor', stroke: 'none' }));
+      svg.appendChild(make('line', { x1: 19, y1: 5, x2: 19, y2: 19 }));
+    } else if (name === 'skipback') {
+      svg.appendChild(make('path', { d: 'M1 4v6h6' }));
+      svg.appendChild(make('path', { d: 'M3.51 15a9 9 0 1 0 2.13-9.36L1 10' }));
+    } else if (name === 'skipfwd') {
+      svg.appendChild(make('path', { d: 'M23 4v6h-6' }));
+      svg.appendChild(make('path', { d: 'M20.49 15a9 9 0 1 1-2.12-9.36L23 10' }));
+    } else if (name === 'check') {
+      svg.appendChild(make('polyline', { points: '20 6 9 17 4 12' }));
+    } else if (name === 'stats') {
+      svg.appendChild(make('path', { d: 'M12 14l4-4' }));
+      svg.appendChild(make('path', { d: 'M3.34 19a10 10 0 1 1 17.32 0' }));
     }
     return svg;
+  }
+
+  function createSkipButtonContent(doc, dir, seconds) {
+    const wrap = doc.createElement('span');
+    wrap.className = 'ss-up-skip-face';
+    wrap.appendChild(createSvgIcon(doc, dir === 'back' ? 'skipback' : 'skipfwd', 26));
+    const num = doc.createElement('span');
+    num.className = 'ss-up-skip-num';
+    num.textContent = String(seconds);
+    wrap.appendChild(num);
+    return wrap;
   }
 
   // ---- Container-Fullscreen Player Control-Bar CC & Quick Popover ----------
@@ -2472,7 +2658,7 @@
     renderFsBar();
     try {
       const detail = await inspectSubtitleCatResult(result, pref);
-      if (detail.picked) {
+      if (shouldAutoSelectBestSub() && detail.picked) {
         overlayState.fsSearchStatus = `Downloading ${detail.picked.label}...`;
         renderFsBar();
         const downloaded = await downloadSubtitleCatTrack(detail.picked);
@@ -2484,7 +2670,9 @@
         detailUrl: detail.detailUrl,
         readyTracks: detail.readyTracks || [],
       };
-      overlayState.fsSearchStatus = `${subtitleCatLangLabel(pref)} is not pre-generated yet. Pick an available track or open Subtitle Cat:`;
+      overlayState.fsSearchStatus = detail.picked && !shouldAutoSelectBestSub()
+        ? `Pick a track (${(detail.readyTracks || []).length} found):`
+        : `${subtitleCatLangLabel(pref)} is not pre-generated yet. Pick an available track or open Subtitle Cat:`;
     } catch (err) {
       overlayState.fsSearchStatus = err && err.message ? err.message : 'Could not fetch subtitle details.';
     } finally {
@@ -2536,7 +2724,12 @@
   }
 
   function renderFsBar() {
+    // Unified Player owns CC in its dock — never stack the old floating FS CC on top.
     if (typeof unifiedPlayer !== 'undefined' && unifiedPlayer.active) {
+      removeFsBar();
+      return;
+    }
+    if (IS_TOP && typeof topController !== 'undefined' && topController.takeoverActive) {
       removeFsBar();
       return;
     }
@@ -2552,63 +2745,59 @@
     }
     ensureOverlayStyles(doc);
 
-    // On PC desktop, prefer injecting CC directly into the player's own control bar.
-    // On Mobile/Touch (Edge Android), always keep the floating fullscreen CC button
-    // accessible at the top-right so cramped/rebuilt mobile player bars never hide it.
-    let controlTarget = isTouchMobileDevice() ? null : findPlayerControlBar(fs);
+    // Dock into the player's own control bar only. No floating top-right CC overlay —
+    // mobile uses Unified Player / expand pill instead (floating CC was covering the HUD).
+    let controlTarget = findPlayerControlBar(fs);
     overlayState.fsDockedToPlayer = Boolean(controlTarget);
 
-    if (controlTarget) {
-      clearFsActivitySync();
-      if (!overlayState.fsPlayerBtnEl || !overlayState.fsPlayerBtnEl.isConnected || overlayState.fsPlayerBtnEl.parentNode !== controlTarget.bar) {
-        if (overlayState.fsPlayerBtnEl) overlayState.fsPlayerBtnEl.remove();
-        const playerBtn = doc.createElement('button');
-        playerBtn.type = 'button';
-        playerBtn.id = FS_PLAYER_BTN_ID;
-        playerBtn.title = overlayState.active ? 'Sub Stream controls' : 'Load .srt/.vtt subtitle';
-        playerBtn.setAttribute('aria-label', 'Sub Stream captions');
-        playerBtn.appendChild(createSvgIcon(doc, 'cc', 20));
-        playerBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          overlayState.fsBarExpanded = !overlayState.fsBarExpanded;
-          if (overlayState.fsBarExpanded) overlayState.fsBarExpandedAt = Date.now();
-          renderFsBar();
-          if (overlayState.fsBarExpanded) scheduleFsBarCollapse();
-        });
-        try {
-          if (controlTarget.before && controlTarget.before.parentNode === controlTarget.bar && typeof controlTarget.bar.insertBefore === 'function') {
-            controlTarget.bar.insertBefore(playerBtn, controlTarget.before);
-          } else {
-            controlTarget.bar.appendChild(playerBtn);
-          }
-        } catch (_) {
-          try { controlTarget.bar.appendChild(playerBtn); } catch (__) { /* ignore */ }
-        }
-        overlayState.fsPlayerBtnEl = playerBtn;
-      }
+    if (!controlTarget) {
+      removeFsBar();
+      return;
+    }
 
-      // Post-injection visibility verification: if the player's CSS/overflow/built-in CC bar
-      // hides, collapses, or clips our injected button, fall back immediately to the floating CC button.
-      if (!overlayState.fsPlayerBtnEl.isConnected || !isElementVisiblyShown(overlayState.fsPlayerBtnEl, fs)) {
-        if (overlayState.fsPlayerBtnEl) overlayState.fsPlayerBtnEl.remove();
-        overlayState.fsPlayerBtnEl = null;
-        overlayState.fsDockedToPlayer = false;
-        controlTarget = null;
-      } else {
-        overlayState.fsPlayerBtnEl.classList.toggle('ss-active', Boolean(overlayState.active));
-
-        // When docked inside player controls and collapsed, remove floating popover completely.
-        if (!overlayState.fsBarExpanded) {
-          if (overlayState.fsBarEl) {
-            overlayState.fsBarEl.remove();
-            overlayState.fsBarEl = null;
-          }
-          return;
+    clearFsActivitySync();
+    if (!overlayState.fsPlayerBtnEl || !overlayState.fsPlayerBtnEl.isConnected || overlayState.fsPlayerBtnEl.parentNode !== controlTarget.bar) {
+      if (overlayState.fsPlayerBtnEl) overlayState.fsPlayerBtnEl.remove();
+      const playerBtn = doc.createElement('button');
+      playerBtn.type = 'button';
+      playerBtn.id = FS_PLAYER_BTN_ID;
+      playerBtn.title = overlayState.active ? 'Sub Stream controls' : 'Load .srt/.vtt subtitle';
+      playerBtn.setAttribute('aria-label', 'Sub Stream captions');
+      playerBtn.appendChild(createSvgIcon(doc, 'cc', 20));
+      playerBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        overlayState.fsBarExpanded = !overlayState.fsBarExpanded;
+        if (overlayState.fsBarExpanded) overlayState.fsBarExpandedAt = Date.now();
+        renderFsBar();
+        if (overlayState.fsBarExpanded) scheduleFsBarCollapse();
+      });
+      try {
+        if (controlTarget.before && controlTarget.before.parentNode === controlTarget.bar && typeof controlTarget.bar.insertBefore === 'function') {
+          controlTarget.bar.insertBefore(playerBtn, controlTarget.before);
+        } else {
+          controlTarget.bar.appendChild(playerBtn);
         }
+      } catch (_) {
+        try { controlTarget.bar.appendChild(playerBtn); } catch (__) { /* ignore */ }
       }
-    } else if (overlayState.fsPlayerBtnEl) {
-      overlayState.fsPlayerBtnEl.remove();
-      overlayState.fsPlayerBtnEl = null;
+      overlayState.fsPlayerBtnEl = playerBtn;
+    }
+
+    // If the player's CSS hides the docked button, do not fall back to a floating overlay.
+    if (!overlayState.fsPlayerBtnEl.isConnected || !isElementVisiblyShown(overlayState.fsPlayerBtnEl, fs)) {
+      removeFsBar();
+      return;
+    }
+
+    overlayState.fsPlayerBtnEl.classList.toggle('ss-active', Boolean(overlayState.active));
+
+    // When docked and collapsed, keep only the in-bar button (no floating popover host).
+    if (!overlayState.fsBarExpanded) {
+      if (overlayState.fsBarEl) {
+        overlayState.fsBarEl.remove();
+        overlayState.fsBarEl = null;
+      }
+      return;
     }
 
     if (!overlayState.fsBarEl || !overlayState.fsBarEl.isConnected || overlayState.fsBarEl.parentNode !== fs) {
@@ -2617,7 +2806,6 @@
       bar.id = FS_BAR_ID;
       fs.appendChild(bar);
       overlayState.fsBarEl = bar;
-      if (!controlTarget) bindFsActivitySync(fs);
     }
 
     const bar = overlayState.fsBarEl;
@@ -2973,6 +3161,14 @@
   }
 
   function ensureFsBarAlive(force = false) {
+    if (typeof unifiedPlayer !== 'undefined' && unifiedPlayer.active) {
+      removeFsBar();
+      return;
+    }
+    if (IS_TOP && typeof topController !== 'undefined' && topController.takeoverActive) {
+      removeFsBar();
+      return;
+    }
     const fs = getFullscreenElement();
     if (!isContainerFullscreenElement(fs)) return;
     // Fast O(1) DOM-disconnect check runs every call (zero layout thrash).
@@ -3473,7 +3669,7 @@
       if (typeof e.preventDefault === 'function') e.preventDefault();
       if (typeof e.stopPropagation === 'function') e.stopPropagation();
 
-      const stepS = finishedSide === 'left' ? -10 : 10;
+      const stepS = finishedSide === 'left' ? -getSeekStepS(loadSettings()) : getSeekStepS(loadSettings());
       const maxDur = Number.isFinite(Number(video.duration)) && Number(video.duration) > 0
         ? Number(video.duration)
         : Infinity;
@@ -3809,6 +4005,110 @@
     };
   }
 
+  function formatTransferSpeed(bytesPerSec) {
+    const bps = Number(bytesPerSec);
+    if (!Number.isFinite(bps) || bps <= 0) return '';
+    if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(2)} MB/s`;
+    return `${Math.max(1, Math.round(bps / 1024))} KB/s`;
+  }
+
+  function collectVideoStats(doc, video) {
+    const cur = video ? (Number(video.currentTime) || 0) : 0;
+    const dur = video && Number.isFinite(Number(video.duration)) && Number(video.duration) > 0 ? Number(video.duration) : 0;
+    const resLabel = formatVideoResLabel(video) || '—';
+    const dims = video && video.videoWidth && video.videoHeight ? `${video.videoWidth}×${video.videoHeight}` : '';
+
+    let bufferedPct = 0;
+    let bufferAheadS = 0;
+    try {
+      if (video && video.buffered && video.buffered.length > 0) {
+        let maxEnd = 0;
+        for (let i = 0; i < video.buffered.length; i += 1) {
+          const s = video.buffered.start(i);
+          const e = video.buffered.end(i);
+          if (e > maxEnd) maxEnd = e;
+          if (cur >= s && cur <= e) bufferAheadS = Math.max(bufferAheadS, e - cur);
+        }
+        if (dur > 0) bufferedPct = clamp((maxEnd / dur) * 100, 0, 100, 0);
+        if (!bufferAheadS && maxEnd > cur) bufferAheadS = maxEnd - cur;
+      }
+    } catch (_) { /* ignore */ }
+
+    let totalFrames = 0;
+    let droppedFrames = 0;
+    try {
+      if (video && typeof video.getVideoPlaybackQuality === 'function') {
+        const q = video.getVideoPlaybackQuality();
+        if (q) {
+          totalFrames = Number(q.totalVideoFrames) || 0;
+          droppedFrames = Number(q.droppedVideoFrames) || 0;
+        }
+      }
+    } catch (_) { /* ignore */ }
+
+    let speedText = '';
+    try {
+      const perf = (typeof performance !== 'undefined' && performance) || (RAW_WINDOW && RAW_WINDOW.performance);
+      if (perf && typeof perf.getEntriesByType === 'function') {
+        const entries = perf.getEntriesByType('resource') || [];
+        for (let i = entries.length - 1; i >= 0 && i >= entries.length - 40; i -= 1) {
+          const e = entries[i];
+          if (!e || !(e.transferSize > 0) || !(e.duration > 0)) continue;
+          const n = String(e.name || '');
+          if (/\.(mp4|m4s|ts|webm|mkv|m3u8|mpd)(?:$|\?)|videoplayback|range=/i.test(n)) {
+            speedText = formatTransferSpeed((e.transferSize * 1000) / Math.max(10, e.duration));
+            break;
+          }
+        }
+      }
+      if (!speedText) {
+        const nav = (typeof navigator !== 'undefined' && navigator) || (RAW_WINDOW && RAW_WINDOW.navigator);
+        const downlinkMbps = Number(nav && nav.connection && nav.connection.downlink) || 0;
+        if (downlinkMbps > 0) speedText = `${(downlinkMbps / 8).toFixed(2)} MB/s`;
+      }
+    } catch (_) { /* ignore */ }
+
+    const src = String((video && (video.currentSrc || video.src)) || '').trim();
+    const hashMatch = src.match(/\/([a-f0-9]{40})(?:\/|$|\?)/i) || src.match(/btih:([a-f0-9]{40})/i);
+    const infoHash = hashMatch ? hashMatch[1].toLowerCase() : '';
+
+    return {
+      qualityText: resLabel,
+      dimsText: dims,
+      droppedText: totalFrames > 0 ? `${droppedFrames} / ${totalFrames} drop` : `${droppedFrames} dropped`,
+      speedText: speedText || '—',
+      bufferedText: `${bufferedPct.toFixed(1)} %`,
+      bufferAheadText: `+${Math.round(bufferAheadS)}s ahead`,
+      infoHash,
+      sourceLabel: infoHash ? 'Info hash' : 'Stream URL',
+      sourceValue: infoHash || src || '—',
+    };
+  }
+
+  function copyTextToClipboard(text) {
+    const val = String(text || '');
+    if (!val || val === '—') return false;
+    try {
+      const nav = typeof navigator !== 'undefined' ? navigator : (window && window.navigator);
+      if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        nav.clipboard.writeText(val).catch(() => {});
+        return true;
+      }
+    } catch (_) { /* fallback below */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      (document.body || document.documentElement).appendChild(ta);
+      ta.select();
+      const ok = document.execCommand ? document.execCommand('copy') : false;
+      ta.remove();
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
   const unifiedPlayer = {
     active: false,
     video: null,
@@ -3824,7 +4124,9 @@
     hudTimer: null,
     toastTimer: null,
     ccOpen: false,
-    panelTab: 'subs', // 'subs' | 'quality' | 'settings'
+    panelTab: 'subs',
+    settingsTab: 'captions',
+    subsHidden: false, // 'subs' | 'quality' | 'settings'
     lastResDims: '',
     lastQualityPollAt: 0,
     lastResumeSaveAt: 0,
@@ -3842,6 +4144,7 @@
     searchFallback: null,
     searchPendingSeries: null,
     seeking: false,
+    screenOrientation: 'landscape',
     brightness: 1.0,
     requestedFs: false,
     enteredFsAt: 0,
@@ -3888,6 +4191,7 @@
       const doc = video.ownerDocument || document;
       this.doc = doc;
       this.video = video;
+      this.screenOrientation = 'landscape';
       this.settings = loadSettings();
       if (options.settings && typeof options.settings === 'object') {
         this.settings = sanitizeSettings({ ...this.settings, ...options.settings });
@@ -3903,6 +4207,8 @@
       this.hudVisible = true;
       this.ccOpen = false;
       this.panelTab = 'subs';
+      this.settingsTab = 'captions';
+      this.subsHidden = false;
       this.lastResDims = '';
       this.lastQualityPollAt = 0;
       this.lastResumeSaveAt = 0;
@@ -3977,12 +4283,15 @@
         }, 6500);
       }
 
-      // YouTube Native Mode: discover caption tracks & auto-load if YouTube CC was already ON
+      // YouTube Native Mode: discover caption tracks & auto-load English (or active YT CC)
       if (isYouTubeHost()) {
         this.refreshYouTubeCaptions(true);
+      } else {
+        this.autoLoadNativeTextTrack();
       }
 
       this.bindStageEvents();
+      this.applyOrientationLayout(this.screenOrientation || 'landscape');
       this.renderUi();
       this.scheduleHudHide();
       this.startTickLoop();
@@ -4030,13 +4339,7 @@
     },
 
     tryLockLandscape() {
-      if (!isTouchMobileDevice()) return;
-      try {
-        if (window.screen && window.screen.orientation && typeof window.screen.orientation.lock === 'function') {
-          const p = window.screen.orientation.lock('landscape');
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        }
-      } catch (_) { /* ignore */ }
+      this.lockScreenOrientation('landscape', { silent: true });
     },
 
     tryUnlockOrientation() {
@@ -4045,6 +4348,75 @@
           window.screen.orientation.unlock();
         }
       } catch (_) { /* ignore */ }
+    },
+
+    isPortraitViewport() {
+      return isPortraitViewport();
+    },
+
+    isPortraitUi() {
+      const shell = this.ui && this.ui.shell;
+      if (shell && shell.classList.contains('force-landscape')) return false;
+      if (shell && shell.classList.contains('force-portrait')) return true;
+      if (this.screenOrientation === 'portrait') return true;
+      // Width / aspect driven: narrow or taller-than-wide player => portrait layout.
+      const w = shell ? shell.clientWidth : 0;
+      const h = shell ? shell.clientHeight : 0;
+      if (w > 0 && h > 0) return h > w || w < 560;
+      return this.isPortraitViewport();
+    },
+
+    displayFontSize() {
+      const shell = this.ui && this.ui.shell;
+      return adaptiveDisplayFontSize(overlayState.settings.fontSize, {
+        forceLandscape: Boolean(shell && shell.classList.contains('force-landscape')),
+        forcePortrait: Boolean(shell && shell.classList.contains('force-portrait')),
+        preferPortrait: this.screenOrientation === 'portrait',
+      });
+    },
+
+    applyOrientationLayout(mode = this.screenOrientation) {
+      const shell = this.ui && this.ui.shell;
+      if (!shell) return;
+      const next = SCREEN_ORIENTATIONS.has(mode) ? mode : 'landscape';
+      const portraitVp = this.isPortraitViewport();
+      shell.classList.toggle('force-landscape', next === 'landscape' && portraitVp);
+      shell.classList.toggle('force-portrait', next === 'portrait' && !portraitVp);
+      shell.classList.toggle('portrait-ui', this.isPortraitUi());
+      if (this.ui && this.ui.stOrientButtons) {
+        for (const btn of this.ui.stOrientButtons) btn.classList.toggle('active', btn.dataset.orient === next);
+      }
+      // Font / clearance depend on force-* classes — refresh live cue box.
+      if (this.lastSubText) this.renderSubtitle(this.lastSubText, this.lastSubDir || 'auto');
+    },
+
+    lockScreenOrientation(mode, options = {}) {
+      const next = SCREEN_ORIENTATIONS.has(mode) ? mode : 'landscape';
+      this.screenOrientation = next;
+      // Always apply CSS layout fallback (works even when OS orientation.lock is blocked).
+      this.applyOrientationLayout(next);
+      try {
+        if (window.screen && window.screen.orientation && typeof window.screen.orientation.lock === 'function') {
+          const p = window.screen.orientation.lock(next);
+          if (p && typeof p.then === 'function') {
+            p.then(() => {
+              // Real lock succeeded — viewport should match; clear CSS force.
+              this.applyOrientationLayout(next);
+            }).catch(() => {
+              // Keep CSS forced layout; no scary toast.
+            });
+          }
+        }
+      } catch (_) { /* ignore — CSS fallback already applied */ }
+      if (!options.silent) {
+        this.showToast(next === 'portrait' ? 'Portrait' : 'Landscape');
+      }
+      return true;
+    },
+
+    toggleScreenOrientation() {
+      const next = this.screenOrientation === 'portrait' ? 'landscape' : 'portrait';
+      this.lockScreenOrientation(next);
     },
 
     mountStage(doc) {
@@ -4061,8 +4433,8 @@
       const styleEl = doc.createElement('style');
       styleEl.textContent = `
         :host {
-          --accent: #35df86;
-          --accent-press: #24bf6e;
+          --accent: #1ed760;
+          --accent-press: #17b84e;
           --text: #f3fff8;
           --muted: #a8bab1;
           --surface: rgba(8, 16, 15, 0.88);
@@ -4084,6 +4456,16 @@
           position: relative; width: 100%; height: 100%; background: #000;
           display: flex; align-items: center; justify-content: center; overflow: hidden;
         }
+        /* Forced orientation when OS screen.orientation.lock is blocked (common on YouTube / desktop). */
+        .ss-up-shell.force-landscape,
+        .ss-up-shell.force-portrait {
+          position: absolute; top: 50%; left: 50%;
+          width: 100vh; width: 100dvh; height: 100vw; height: 100dvw;
+          max-width: none; max-height: none;
+          transform-origin: center center;
+        }
+        .ss-up-shell.force-landscape { transform: translate(-50%, -50%) rotate(90deg); }
+        .ss-up-shell.force-portrait { transform: translate(-50%, -50%) rotate(-90deg); }
         .ss-up-shell.css-mode { background: transparent; pointer-events: none; }
         .ss-up-shell.css-mode .ss-up-gestures,
         .ss-up-shell.css-mode .ss-up-top,
@@ -4106,15 +4488,33 @@
         .ss-up-subs {
           position: absolute; left: 50%; transform: translateX(-50%);
           z-index: 3; pointer-events: none;
-          max-width: min(92vw, 1100px); text-align: center;
+          max-width: min(92%, 1100px); text-align: center;
           padding: 4px 12px; color: #ffffff; font-weight: 600; line-height: 1.25;
           text-shadow: 0 1px 3px rgba(0,0,0,0.95), 0 2px 8px rgba(0,0,0,0.85), 0 0 2px rgba(0,0,0,0.95);
-          transition: opacity 120ms ease;
+          transition: opacity 120ms ease, font-size 120ms ease, bottom 120ms ease;
         }
         .ss-up-subs.box {
           padding: 8px 16px; border-radius: 10px; background: rgba(2, 6, 5, 0.76);
         }
         .ss-up-subs-text { white-space: pre-line; word-break: break-word; }
+        /* force-* shells swap width/height + rotate; % is shell-relative (vw is still phone upright). */
+        .ss-up-shell.force-landscape .ss-up-subs,
+        .ss-up-shell.force-portrait .ss-up-subs {
+          max-width: min(90%, 920px);
+          padding: 2px 8px;
+          line-height: 1.12;
+          font-weight: 600;
+        }
+        .ss-up-shell.force-landscape .ss-up-subs.box,
+        .ss-up-shell.force-portrait .ss-up-subs.box {
+          padding: 4px 10px; border-radius: 8px;
+        }
+        .ss-up-shell.portrait-ui .ss-up-subs {
+          max-width: min(92%, 420px);
+          padding: 3px 10px;
+          line-height: 1.2;
+        }
+        .ss-up-shell.portrait-ui .ss-up-subs.box { padding: 6px 12px; border-radius: 8px; }
         .ss-up-toast {
           position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
           z-index: 5; pointer-events: none;
@@ -4166,55 +4566,166 @@
 
         .ss-up-bottom {
           position: absolute; bottom: 0; left: 0; right: 0; z-index: 4;
-          display: flex; flex-direction: column; gap: 8px;
-          padding: 18px max(14px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
-          background: linear-gradient(0deg, rgba(2, 6, 5, 0.9) 0%, rgba(2, 6, 5, 0) 100%);
+          display: flex; flex-direction: column; gap: 4px;
+          padding: 22px max(16px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+          background: linear-gradient(0deg, rgba(2, 6, 5, 0.90) 0%, rgba(2, 6, 5, 0.44) 58%, rgba(2, 6, 5, 0) 100%);
           transition: opacity 200ms ease, transform 200ms ease;
         }
-        .ss-up-bottom.hidden-hud { opacity: 0; pointer-events: none; transform: translateY(12px); }
+        .ss-up-bottom.hidden-hud { opacity: 0; pointer-events: none; transform: translateY(10px); }
 
+        .ss-up-seek-row {
+          display: flex; align-items: center; width: 100%;
+        }
         .ss-up-seek-wrap {
-          position: relative; height: 24px; display: flex; align-items: center; cursor: pointer; touch-action: none;
+          position: relative; flex: 1 1 auto; min-width: 0; height: 20px;
+          display: flex; align-items: center; cursor: pointer; touch-action: none;
         }
         .ss-up-seek-track {
-          position: relative; width: 100%; height: 5px; border-radius: 999px;
-          background: rgba(255, 255, 255, 0.22); overflow: hidden;
+          position: relative; width: 100%; height: 4px; border-radius: 999px;
+          background: rgba(255, 255, 255, 0.28); overflow: hidden;
+          transition: height 120ms ease;
         }
+        .ss-up-seek-wrap:hover .ss-up-seek-track,
+        .ss-up-seek-wrap:active .ss-up-seek-track { height: 6px; }
         .ss-up-seek-buf {
           position: absolute; top: 0; left: 0; bottom: 0; width: 0%;
-          background: rgba(255, 255, 255, 0.34);
+          background: rgba(255, 255, 255, 0.36);
         }
         .ss-up-seek-fill {
           position: absolute; top: 0; left: 0; bottom: 0; width: 0%;
           background: var(--accent);
         }
         .ss-up-seek-thumb {
-          position: absolute; top: 50%; left: 0%; width: 15px; height: 15px;
+          position: absolute; top: 50%; left: 0%; width: 13px; height: 13px;
           border-radius: 50%; background: var(--accent);
-          transform: translate(-50%, -50%); box-shadow: 0 0 0 3px rgba(53, 223, 134, 0.28);
+          transform: translate(-50%, -50%); box-shadow: 0 0 0 3px rgba(30, 215, 96, 0.25);
+          transition: transform 120ms ease;
         }
-        .ss-up-ctrl-row {
-          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        .ss-up-seek-wrap:hover .ss-up-seek-thumb,
+        .ss-up-seek-wrap:active .ss-up-seek-thumb { transform: translate(-50%, -50%) scale(1.15); }
+
+        /* Standard edge-to-edge control bar: playback + volume + time on left, tools + fullscreen on right. */
+        .ss-up-dock {
+          display: flex; align-items: center; justify-content: space-between; gap: 12px;
+          width: 100%; min-height: 44px; padding: 0;
+          background: transparent; border: 0; box-shadow: none;
         }
-        .ss-up-ctrl-left, .ss-up-ctrl-right {
-          display: flex; align-items: center; gap: 6px;
+        .ss-up-dock svg { stroke-width: 1.8; }
+        .ss-up-bar-left, .ss-up-bar-right {
+          display: flex; align-items: center; gap: 2px; min-width: 0;
+        }
+        .ss-up-bar-left { flex: 1 1 auto; }
+        .ss-up-bar-right { flex: 0 0 auto; gap: 4px; }
+        .ss-up-dock-btn {
+          flex: 0 0 auto;
+          box-sizing: border-box;
+          min-width: 38px; height: 38px; padding: 0 7px;
+          border-radius: 8px;
+          background: transparent; border: 0;
+          color: #fff;
+          display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+          transition: background 120ms ease, color 120ms ease;
+        }
+        .ss-up-dock-btn:hover, .ss-up-dock-btn:active { background: rgba(255, 255, 255, 0.14); }
+        .ss-up-dock-btn.active { color: var(--accent); }
+        .ss-up-dock-btn.play {
+          width: 40px; height: 40px; min-width: 40px; padding: 0;
+          border-radius: 10px;
+          color: #fff;
+        }
+        .ss-up-dock-btn.play:hover, .ss-up-dock-btn.play:active { background: rgba(30, 215, 96, 0.22); color: var(--accent); }
+        .ss-up-skip-face {
+          position: relative; display: inline-flex; align-items: center; justify-content: center;
+          width: 24px; height: 24px;
+        }
+        .ss-up-skip-num {
+          position: absolute; inset: 0; display: grid; place-items: center;
+          font-size: 8px; font-weight: 700; line-height: 1; pointer-events: none; padding-top: 1px;
+        }
+        .ss-up-time-group {
+          display: inline-flex; align-items: center; gap: 4px; margin-left: 6px;
+          white-space: nowrap; flex: 0 0 auto;
         }
         .ss-up-time {
-          font-size: 12.5px; font-weight: 700; color: var(--text);
-          font-variant-numeric: tabular-nums; margin-left: 4px;
+          font-size: 12.5px; font-weight: 600; color: rgba(255, 255, 255, 0.96);
+          font-variant-numeric: tabular-nums; white-space: nowrap;
+        }
+        .ss-up-time-sep { font-size: 12px; color: rgba(255, 255, 255, 0.45); }
+        .ss-up-time.dur { color: rgba(255, 255, 255, 0.68); }
+        .ss-up-pill-btn {
+          height: 34px; min-width: 36px; padding: 0 9px; border-radius: 8px;
+          background: rgba(255, 255, 255, 0.08);
+          border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+        .ss-up-pill-btn:hover, .ss-up-pill-btn:active {
+          background: rgba(255, 255, 255, 0.18);
+          border-color: rgba(255, 255, 255, 0.24);
+        }
+        .ss-up-pill-btn.active {
+          background: rgba(30, 215, 96, 0.18);
+          border-color: rgba(30, 215, 96, 0.48);
+          color: var(--accent);
+        }
+        .ss-up-dock-val {
+          font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap;
+          max-width: 5.5em; overflow: hidden; text-overflow: ellipsis;
+        }
+        .ss-up-cc-state { display: none; font-size: 11px; font-weight: 700; }
+        .ss-up-vol-wrap {
+          flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; margin-left: 2px;
         }
         .ss-up-vol-range {
-          width: 76px; accent-color: var(--accent); cursor: pointer;
+          -webkit-appearance: none; appearance: none; background: transparent;
+          width: 74px; height: 18px; margin: 0; cursor: pointer; --vol: 100%;
         }
-        @media (max-width: 600px) {
-          .ss-up-vol-range { display: none; }
-          .ss-up-ctrl-row, .ss-up-ctrl-left, .ss-up-ctrl-right { gap: 4px; }
-          .ss-up-icon-btn { width: 32px; height: 32px; }
-          .ss-up-chip-btn { height: 30px; padding: 0 7px; font-size: 11px; }
-          .ss-up-time { font-size: 11px; margin-left: 2px; }
+        .ss-up-vol-range::-webkit-slider-runnable-track {
+          height: 3px; border-radius: 999px;
+          background: linear-gradient(90deg, var(--accent) var(--vol), rgba(255, 255, 255, 0.28) var(--vol));
         }
-        @media (max-width: 440px) {
-          .ss-up-ctrl-row { flex-wrap: wrap; row-gap: 6px; }
+        .ss-up-vol-range::-webkit-slider-thumb {
+          -webkit-appearance: none; appearance: none; width: 12px; height: 12px; margin-top: -4.5px;
+          border-radius: 50%; background: #fff; border: 0; box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.28);
+        }
+        .ss-up-vol-range::-moz-range-track { height: 3px; border-radius: 999px; background: rgba(255, 255, 255, 0.28); }
+        .ss-up-vol-range::-moz-range-progress { height: 3px; border-radius: 999px; background: var(--accent); }
+        .ss-up-vol-range::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 0; }
+
+        /* ---- Portrait / narrow phone: slim 2-row standard stack without side overflow ---- */
+        .ss-up-shell.portrait-ui .ss-up-bottom {
+          gap: 6px;
+          padding: 14px max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+        }
+        .ss-up-shell.portrait-ui .ss-up-dock {
+          flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 6px; min-height: 0;
+        }
+        .ss-up-shell.portrait-ui .ss-up-bar-left {
+          width: 100%; justify-content: space-between;
+        }
+        .ss-up-shell.portrait-ui .ss-up-bar-right {
+          width: 100%; justify-content: space-between;
+          padding: 4px 6px; border-radius: 12px;
+          background: rgba(16, 18, 22, 0.68);
+          border: 1px solid rgba(255, 255, 255, 0.10);
+        }
+        .ss-up-shell.portrait-ui .ss-up-vol-range { display: none; }
+        .ss-up-shell.portrait-ui .ss-up-time-group { margin-left: auto; }
+        .ss-up-shell.portrait-ui .ss-up-time { font-size: 12px; }
+        .ss-up-shell.portrait-ui .ss-up-cc-state { display: inline; }
+        .ss-up-shell.portrait-ui .ss-up-brand { display: none; }
+        .ss-up-shell.portrait-ui .ss-up-title { max-width: min(78vw, 280px); font-size: 12.5px; }
+        .ss-up-shell.portrait-ui .ss-up-cc-panel {
+          left: max(10px, env(safe-area-inset-left, 0px));
+          right: max(10px, env(safe-area-inset-right, 0px));
+          width: auto;
+          bottom: max(130px, calc(env(safe-area-inset-bottom, 0px) + 124px));
+          max-height: min(56vh, calc(100vh - 180px));
+        }
+        .ss-up-shell.portrait-ui .ss-up-resume {
+          bottom: max(130px, calc(env(safe-area-inset-bottom, 0px) + 124px));
+        }
+        @media (pointer: coarse) {
+          .ss-up-shell:not(.portrait-ui) .ss-up-dock-btn { min-width: 42px; height: 42px; }
+          .ss-up-shell:not(.portrait-ui) .ss-up-pill-btn { height: 36px; }
         }
 
         .ss-up-unlock {
@@ -4226,42 +4737,168 @@
         }
 
         .ss-up-cc-panel {
-          position: absolute; bottom: max(76px, calc(env(safe-area-inset-bottom, 0px) + 74px));
-          right: max(14px, env(safe-area-inset-right, 0px)); z-index: 6;
-          width: min(372px, calc(100vw - 28px)); max-height: min(72vh, calc(100vh - 104px)); overflow-y: auto;
+          position: absolute; bottom: max(92px, calc(env(safe-area-inset-bottom, 0px) + 86px));
+          right: max(16px, env(safe-area-inset-right, 0px)); z-index: 6;
+          width: min(336px, calc(100vw - 28px)); max-height: min(74vh, calc(100vh - 120px)); overflow-y: auto;
           overscroll-behavior: contain;
-          background: rgba(8, 16, 15, 0.96); border: 1px solid rgba(53, 223, 134, 0.36);
-          border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
-          box-shadow: 0 18px 42px rgba(0, 0, 0, 0.72);
+          background: rgba(13, 16, 20, 0.94);
+          -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+          box-shadow: 0 20px 48px rgba(0, 0, 0, 0.72);
         }
-        .ss-up-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .ss-up-cc-panel.compact {
+          width: min(228px, calc(100vw - 28px));
+          padding: 8px;
+          gap: 6px;
+        }
+        .ss-up-panel-head {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          padding-bottom: 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .ss-up-cc-panel.compact .ss-up-panel-head { padding: 2px 4px 6px; }
+        .ss-up-panel-title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
         .ss-up-panel-title { font-size: 13px; font-weight: 800; letter-spacing: 0.01em; color: var(--text); }
-        .ss-up-section { display: flex; flex-direction: column; gap: 8px; }
-        .ss-up-cc-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-        .ss-up-cc-lbl { font-size: 11.5px; font-weight: 700; color: var(--muted); }
-        .ss-up-cc-val { font-size: 12.5px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
-        .ss-up-range { width: 100%; accent-color: var(--accent); height: 24px; cursor: pointer; }
+        .ss-up-panel-badge {
+          font-size: 10.5px; font-weight: 700; color: var(--muted);
+          padding: 2px 6px; border-radius: 999px;
+          background: rgba(255, 255, 255, 0.07);
+        }
+        .ss-up-panel-head-acts { display: flex; align-items: center; gap: 6px; }
+        .ss-up-section { display: flex; flex-direction: column; gap: 10px; }
+        .ss-up-cc-panel.compact .ss-up-section { gap: 4px; }
+        .ss-up-cc-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+        .ss-up-cc-lbl { font-size: 11.5px; font-weight: 600; color: rgba(255, 255, 255, 0.68); }
+        .ss-up-cc-val { font-size: 12px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+        .ss-up-range { width: 100%; accent-color: var(--accent); height: 22px; cursor: pointer; margin: 0; }
+        .ss-up-menu-list {
+          display: flex; flex-direction: column; gap: 2px;
+          max-height: 220px; overflow-y: auto; overscroll-behavior: contain;
+        }
+        .ss-up-menu-item {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          width: 100%; height: 34px; padding: 0 10px; border-radius: 8px;
+          background: transparent; color: rgba(255, 255, 255, 0.9);
+          font-size: 12.5px; font-weight: 600; text-align: left;
+          transition: background 110ms ease, color 110ms ease;
+        }
+        .ss-up-menu-item:hover, .ss-up-menu-item:active { background: rgba(255, 255, 255, 0.08); }
+        .ss-up-menu-item.active {
+          background: rgba(53, 223, 134, 0.14);
+          color: var(--accent);
+        }
+        .ss-up-menu-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+        .ss-up-menu-left > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .ss-up-menu-tag {
+          font-size: 9.5px; font-weight: 800; letter-spacing: 0.03em;
+          padding: 1px 5px; border-radius: 4px;
+          background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.72);
+          flex: 0 0 auto;
+        }
+        .ss-up-menu-item.active .ss-up-menu-tag {
+          background: rgba(53, 223, 134, 0.22); color: var(--accent);
+        }
+        .ss-up-menu-check { display: none; flex: 0 0 auto; color: var(--accent); }
+        .ss-up-menu-item.active .ss-up-menu-check { display: inline-flex; }
+        .ss-up-offset-grid {
+          display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+        }
+        .ss-up-offset-grid .ss-up-chip-btn {
+          width: 100%; height: 30px; padding: 0 4px; border-radius: 8px;
+          font-size: 11.5px; font-variant-numeric: tabular-nums;
+          background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .ss-up-actions-grid {
+          display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+        }
+        .ss-up-actions-grid .ss-up-chip-btn {
+          width: 100%; height: 34px; border-radius: 9px;
+          background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        .ss-up-danger-btn {
+          width: 100%; height: 32px; border-radius: 9px;
+          background: rgba(255, 93, 108, 0.14); border: 1px solid rgba(255, 93, 108, 0.34);
+          color: #ffb3ba; font-size: 12px; font-weight: 700;
+        }
+        .ss-up-danger-btn:hover, .ss-up-danger-btn:active { background: rgba(255, 93, 108, 0.24); }
+        .ss-up-yt-quick {
+          display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+        }
+        .ss-up-yt-quick .ss-up-chip-btn {
+          width: 100%; height: 30px; border-radius: 8px; font-size: 11.5px;
+        }
         .ss-up-swatch {
-          width: 28px; height: 28px; border-radius: 50%;
+          width: 24px; height: 24px; border-radius: 50%;
           border: 2px solid rgba(255, 255, 255, 0.24);
+          transition: transform 110ms ease;
         }
         .ss-up-swatch.active {
           border-color: var(--accent);
           box-shadow: 0 0 0 2px rgba(53, 223, 134, 0.4);
-          transform: scale(1.06);
+          transform: scale(1.08);
         }
         .ss-up-seg {
-          display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px;
-          background: rgba(2, 6, 5, 0.85); padding: 3px; border-radius: 10px;
-          border: 1px solid var(--stroke);
+          display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+          background: rgba(255, 255, 255, 0.05); padding: 3px; border-radius: 9px;
+          border: 1px solid rgba(255, 255, 255, 0.08);
         }
         .ss-up-seg.two { grid-template-columns: repeat(2, 1fr); }
+        .ss-up-seg.four { grid-template-columns: repeat(4, 1fr); }
         .ss-up-seg button {
-          min-height: 32px; border-radius: 7px; font-size: 11.5px; font-weight: 700; color: var(--muted);
+          min-height: 28px; border-radius: 6px; font-size: 11px; font-weight: 700; color: rgba(255, 255, 255, 0.62);
         }
         .ss-up-seg button.active {
           background: rgba(53, 223, 134, 0.2); color: var(--accent);
-          box-shadow: inset 0 0 0 1px rgba(53, 223, 134, 0.4);
+          box-shadow: inset 0 0 0 1px rgba(53, 223, 134, 0.36);
+        }
+        .ss-up-kbd-row {
+          display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px;
+          border-top: 1px solid rgba(255, 255, 255, 0.08);
+          font-size: 10.5px; color: rgba(255, 255, 255, 0.56);
+        }
+        .ss-up-kbd {
+          display: inline-flex; align-items: center; gap: 3px;
+        }
+        .ss-up-kbd kbd {
+          font-family: inherit; font-size: 10px; font-weight: 700;
+          padding: 1px 5px; border-radius: 4px;
+          background: rgba(255, 255, 255, 0.1); color: rgba(255, 255, 255, 0.88);
+        }
+        .ss-up-seek-tip {
+          position: absolute; bottom: 22px; left: 0; transform: translateX(-50%);
+          padding: 3px 7px; border-radius: 6px; pointer-events: none;
+          background: rgba(13, 16, 20, 0.94); border: 1px solid rgba(255, 255, 255, 0.14);
+          font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fff;
+          white-space: nowrap; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+        }
+        .ss-up-stats-grid {
+          display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+          padding: 4px 0 6px;
+        }
+        .ss-up-stats-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+        .ss-up-stats-lbl { font-size: 11px; font-weight: 600; color: rgba(255, 255, 255, 0.58); }
+        .ss-up-stats-val {
+          font-size: 14.5px; font-weight: 800; color: #ffffff;
+          font-variant-numeric: tabular-nums; white-space: nowrap;
+        }
+        .ss-up-stats-sub {
+          font-size: 10.5px; font-weight: 600; color: rgba(255, 255, 255, 0.48);
+          font-variant-numeric: tabular-nums; white-space: nowrap;
+        }
+        .ss-up-stats-hash-box {
+          display: flex; flex-direction: column; gap: 6px;
+          padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .ss-up-stats-hash-row {
+          display: flex; align-items: center; justify-content: space-between; gap: 10px;
+          padding: 6px 8px; border-radius: 8px;
+          background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .ss-up-stats-hash {
+          flex: 1 1 auto; min-width: 0;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11.5px; color: rgba(255, 255, 255, 0.86);
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
         .ss-up-cc-input {
           all: unset; flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 10px;
@@ -4287,8 +4924,8 @@
         }
         .ss-up-cue-ts { font-size: 10.5px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; margin-right: 6px; }
         .ss-up-resume {
-          position: absolute; bottom: max(84px, calc(env(safe-area-inset-bottom, 0px) + 82px));
-          left: max(14px, env(safe-area-inset-left, 0px)); z-index: 6;
+          position: absolute; bottom: max(92px, calc(env(safe-area-inset-bottom, 0px) + 86px));
+          left: max(16px, env(safe-area-inset-left, 0px)); z-index: 6;
           height: 36px; padding: 0 14px; border-radius: 999px;
           background: rgba(8, 16, 15, 0.94); border: 1px solid var(--accent);
           color: var(--accent); font-size: 12.5px; font-weight: 800;
@@ -4312,11 +4949,7 @@
       const toast = el('div', { className: 'ss-up-toast' }, [toastLabel, toastBar]);
 
       const titleSpan = el('span', { className: 'ss-up-title', text: this.getTitleLabel() });
-      const resBtn = el('button', { type: 'button', className: 'ss-up-chip-btn ss-up-res-btn', title: 'Resolution', 'aria-label': 'Video Resolution', text: 'Auto' });
-      const speedBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', title: 'Playback speed', text: '1×' });
       const lockBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Lock controls' }, [createSvgIcon(doc, 'lock', 17)]);
-      const ccBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', title: 'Subtitles', text: 'CC' });
-      const settingsBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Settings', 'aria-label': 'Player Settings' }, [createSvgIcon(doc, 'settings', 17)]);
       const exitBtn = el('button', { type: 'button', className: 'ss-up-icon-btn danger', title: 'Exit Unified Player' }, [createSvgIcon(doc, 'close', 18)]);
 
       const topBar = el('div', { className: 'ss-up-top' }, [
@@ -4324,35 +4957,137 @@
           el('span', { className: 'ss-up-brand', text: 'SUB STREAM' }),
           titleSpan,
         ]),
-        el('div', { className: 'ss-up-top-acts' }, [exitBtn]),
+        el('div', { className: 'ss-up-top-acts' }, [lockBtn, exitBtn]),
       ]);
 
       const seekBuf = el('div', { className: 'ss-up-seek-buf' });
       const seekFill = el('div', { className: 'ss-up-seek-fill' });
       const seekThumb = el('div', { className: 'ss-up-seek-thumb' });
+      const seekTip = el('div', { className: 'ss-up-seek-tip', hidden: true, text: '0:00' });
       const seekWrap = el('div', { className: 'ss-up-seek-wrap' }, [
         el('div', { className: 'ss-up-seek-track' }, [seekBuf, seekFill]),
         seekThumb,
+        seekTip,
+      ]);
+      const seekRow = el('div', { className: 'ss-up-seek-row' }, [seekWrap]);
+      const timeCur = el('span', { className: 'ss-up-time', text: '0:00' });
+      const timeDur = el('span', { className: 'ss-up-time dur', text: '0:00' });
+      const timeGroup = el('div', { className: 'ss-up-time-group' }, [
+        timeCur,
+        el('span', { className: 'ss-up-time-sep', text: '/', 'aria-hidden': 'true' }),
+        timeDur,
       ]);
 
-      const playBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Play / Pause' });
-      const backBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', text: '-10s' });
-      const fwdBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', text: '+10s' });
-      const timeLabel = el('span', { className: 'ss-up-time', text: '0:00 / 0:00' });
+      const playBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn play',
+        title: 'Play / Pause (Space / K)',
+        'aria-label': 'Play / Pause',
+      });
+      const backBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Seek back',
+        'aria-label': 'Seek back',
+      }, [createSkipButtonContent(doc, 'back', getSeekStepS(this.settings))]);
+      const fwdBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Seek forward',
+        'aria-label': 'Seek forward',
+      }, [createSkipButtonContent(doc, 'fwd', getSeekStepS(this.settings))]);
+      const cuePrevBtnDock = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Previous subtitle cue',
+        'aria-label': 'Previous subtitle cue',
+      }, [createSvgIcon(doc, 'prev', 20)]);
+      const cueNextBtnDock = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Next subtitle cue',
+        'aria-label': 'Next subtitle cue',
+      }, [createSvgIcon(doc, 'next', 20)]);
 
-      const muteBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Mute / Unmute' });
+      const muteBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Mute / Unmute (M)',
+        'aria-label': 'Mute / Unmute',
+      });
       const volRange = el('input', {
         type: 'range', className: 'ss-up-vol-range', min: '0', max: '1', step: '0.02', value: '1', 'aria-label': 'Volume',
       });
-      const fsBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Toggle Fullscreen' });
+      const volWrap = el('div', { className: 'ss-up-vol-wrap' }, [muteBtn, volRange]);
 
-      const bottomBar = el('div', { className: 'ss-up-bottom' }, [
-        seekWrap,
-        el('div', { className: 'ss-up-ctrl-row' }, [
-          el('div', { className: 'ss-up-ctrl-left' }, [playBtn, backBtn, fwdBtn, muteBtn, volRange, timeLabel]),
-          el('div', { className: 'ss-up-ctrl-right' }, [resBtn, speedBtn, lockBtn, ccBtn, settingsBtn, fsBtn]),
-        ]),
+      const ccState = el('span', { className: 'ss-up-cc-state', text: 'Off' });
+      const ccBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn ss-up-pill-btn',
+        title: 'Subtitles (C)',
+        'aria-label': 'Subtitles',
+      }, [createSvgIcon(doc, 'cc', 20), ccState]);
+
+      const speedVal = el('span', { className: 'ss-up-dock-val ss-up-speed-val', text: '1.0×' });
+      const speedBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn ss-up-pill-btn ss-up-speed-btn',
+        title: 'Playback speed',
+        'aria-label': 'Playback speed',
+      }, [speedVal]);
+
+      const resVal = el('span', { className: 'ss-up-dock-val', text: 'Auto' });
+      const resBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn ss-up-pill-btn ss-up-res-btn',
+        title: 'Resolution (Q)',
+        'aria-label': 'Video Resolution',
+      }, [resVal]);
+
+      const statsBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Statistics (I)',
+        'aria-label': 'Stream Statistics',
+      }, [createSvgIcon(doc, 'stats', 19)]);
+
+      const settingsBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Settings',
+        'aria-label': 'Player Settings',
+      }, [createSvgIcon(doc, 'sliders', 20)]);
+
+      const fsBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn ss-up-fs-btn',
+        title: 'Toggle Fullscreen (F)',
+        'aria-label': 'Toggle Fullscreen',
+      });
+
+      // Standard full-width player layout (v2.5.0+):
+      // Left: Play | Skip Back | Skip Fwd | Prev/Next Cue | Volume | Time
+      // Right: CC | Speed | Resolution | Stats | Settings | Fullscreen
+      const barLeft = el('div', { className: 'ss-up-bar-left' }, [
+        playBtn,
+        backBtn,
+        fwdBtn,
+        cuePrevBtnDock,
+        cueNextBtnDock,
+        volWrap,
+        timeGroup,
       ]);
+      const barRight = el('div', { className: 'ss-up-bar-right' }, [
+        ccBtn,
+        speedBtn,
+        resBtn,
+        statsBtn,
+        settingsBtn,
+        fsBtn,
+      ]);
+      const dock = el('div', { className: 'ss-up-dock' }, [barLeft, barRight]);
+
+      const bottomBar = el('div', { className: 'ss-up-bottom' }, [seekRow, dock]);
 
       const unlockBtn = el('button', { type: 'button', className: 'ss-up-unlock', hidden: true }, [
         createSvgIcon(doc, 'unlock', 15),
@@ -4360,19 +5095,23 @@
       ]);
       const resumeBtn = el('button', { type: 'button', className: 'ss-up-resume', hidden: true, text: 'Resume' });
 
-      // Inline Subtitles / Settings Panel inside Unified Player (direct per button, no tabs)
+      // Inline Subtitles / Quality / Speed / Settings Panel inside Unified Player
       const panelTitle = el('span', { className: 'ss-up-panel-title', text: 'Subtitles' });
-      const panelCloseBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', style: 'width:32px;height:32px;', title: 'Close Panel' }, [createSvgIcon(doc, 'close', 15)]);
+      const panelBadge = el('span', { className: 'ss-up-panel-badge', hidden: true, text: '' });
+      const ccVisBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:26px;padding:0 8px;font-size:11px;', hidden: true, text: 'Hide' });
+      const panelCloseBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', style: 'width:28px;height:28px;', title: 'Close Panel' }, [createSvgIcon(doc, 'close', 14)]);
 
-      // YouTube Native Captions bar (visible only on youtube.com / m.youtube.com)
+      // YouTube Native Captions bar (clean scrollable list + 2-button quick bar)
       const ytCcStatus = el('span', { className: 'ss-up-cc-val', text: 'Off' });
-      const ytCcRow = el('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' });
-      const ytCcBox = el('div', { hidden: true, style: 'display:flex;flex-direction:column;gap:6px;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:8px;' }, [
+      const ytCcRow = el('div', { className: 'ss-up-menu-list', style: 'max-height:144px;' });
+      const ytCcQuickRow = el('div', { className: 'ss-up-yt-quick' });
+      const ytCcBox = el('div', { hidden: true, style: 'display:flex;flex-direction:column;gap:6px;border-bottom:1px solid rgba(255,255,255,0.08);padding-bottom:8px;' }, [
         el('div', { className: 'ss-up-cc-row' }, [
           el('span', { className: 'ss-up-cc-lbl', text: 'YouTube Captions' }),
           ytCcStatus,
         ]),
         ytCcRow,
+        ytCcQuickRow,
       ]);
 
       // Live Cue Preview + Prev/Next Cue Jump (visible when cues loaded)
@@ -4386,20 +5125,20 @@
       ]);
 
       const ccDelayVal = el('span', { className: 'ss-up-cc-val', text: '0.0s' });
+      const ccDelayResetBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:24px;padding:0 8px;font-size:11px;', text: 'Reset' });
       const ccDelayButtons = [
         { label: '-5s', d: -5000 },
         { label: '-1s', d: -1000 },
         { label: '-0.5s', d: -500 },
         { label: '-0.1s', d: -100 },
-        { label: '0s', d: 0 },
         { label: '+0.1s', d: 100 },
         { label: '+0.5s', d: 500 },
         { label: '+1s', d: 1000 },
         { label: '+5s', d: 5000 },
-      ].map((b) => el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:30px;padding:0 8px;font-size:11.5px;', dataset: { delta: String(b.d) }, text: b.label }));
+      ].map((b) => el('button', { type: 'button', className: 'ss-up-chip-btn', dataset: { delta: String(b.d) }, text: b.label }));
       const ccFileBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', text: 'Load .srt/.vtt' });
       const ccSearchToggleBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', text: 'Search Subs' });
-      const ccClearBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', hidden: true, text: 'Clear' });
+      const ccClearBtn = el('button', { type: 'button', className: 'ss-up-danger-btn', hidden: true, text: 'Clear Subtitle' });
       const ccSearchSourceButtons = [
         { label: 'Auto', source: 'auto' },
         { label: 'Movies/TV', source: 'opensubs' },
@@ -4437,9 +5176,13 @@
       const subsSection = el('div', { className: 'ss-up-section' }, [
         ytCcBox,
         cuePreviewBox,
-        el('div', { className: 'ss-up-cc-row' }, [el('span', { className: 'ss-up-cc-lbl', text: 'Timing Offset' }), ccDelayVal]),
-        el('div', { className: 'ss-up-cc-row' }, ccDelayButtons),
-        el('div', { className: 'ss-up-cc-row' }, [ccFileBtn, ccSearchToggleBtn, ccClearBtn]),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Timing Offset' }),
+          el('div', { style: 'display:flex;align-items:center;gap:6px;' }, [ccDelayVal, ccDelayResetBtn]),
+        ]),
+        el('div', { className: 'ss-up-offset-grid' }, ccDelayButtons),
+        el('div', { className: 'ss-up-actions-grid' }, [ccFileBtn, ccSearchToggleBtn]),
+        ccClearBtn,
         ccSearchBox,
       ]);
 
@@ -4490,23 +5233,58 @@
         { label: 'On', takeover: 'on' },
         { label: 'Off', takeover: 'off' },
       ].map((t) => el('button', { type: 'button', dataset: { takeover: t.takeover }, text: t.label }));
+      const stOrientButtons = [
+        { label: 'Landscape', orient: 'landscape' },
+        { label: 'Portrait', orient: 'portrait' },
+      ].map((o) => el('button', { type: 'button', dataset: { orient: o.orient }, text: o.label }));
+      const stAutoBestSubButtons = [
+        { label: 'On', autoBest: 'on' },
+        { label: 'Off', autoBest: 'off' },
+      ].map((t) => el('button', { type: 'button', dataset: { autoBest: t.autoBest }, text: t.label }));
+      const stAutoLoadSubButtons = [
+        { label: 'On', autoLoad: 'on' },
+        { label: 'Off', autoLoad: 'off' },
+      ].map((t) => el('button', { type: 'button', dataset: { autoLoad: t.autoLoad }, text: t.label }));
+      const stSeekStepButtons = [5, 10, 15, 30].map((s) => el('button', {
+        type: 'button',
+        className: 'ss-up-chip-btn',
+        style: 'height:30px;padding:0 9px;font-size:11.5px;',
+        dataset: { seekStep: String(s) },
+        text: `${s}s`,
+      }));
       const stPillModeButtons = [
         { label: 'Auto', pillMode: 'auto' },
         { label: 'Always', pillMode: 'always' },
         { label: 'Hidden', pillMode: 'hidden' },
       ].map((m) => el('button', { type: 'button', dataset: { pillMode: m.pillMode }, text: m.label }));
-      const stQualitySource = el('span', { className: 'ss-up-cc-lbl', text: 'Active' });
-      const stQualityVal = el('span', { className: 'ss-up-cc-val', text: 'Auto' });
-      const stQualityRow = el('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' });
+      const stQualitySource = el('span', { className: 'ss-up-cc-lbl', hidden: true, text: 'Active' });
+      const stQualityVal = el('span', { className: 'ss-up-cc-val', hidden: true, text: 'Auto' });
+      const stQualityRow = el('div', { className: 'ss-up-menu-list' });
       const qualitySection = el('div', { className: 'ss-up-section', hidden: true }, [
-        el('div', { className: 'ss-up-cc-row' }, [
-          stQualitySource,
-          stQualityVal,
-        ]),
         stQualityRow,
       ]);
 
-      const settingsSection = el('div', { className: 'ss-up-section', hidden: true }, [
+      const stSpeedList = el('div', { className: 'ss-up-menu-list' }, PLAYER_RATES.map((r) => el('button', {
+        type: 'button',
+        className: 'ss-up-menu-item',
+        dataset: { rate: String(r) },
+      }, [
+        el('span', { className: 'ss-up-menu-left' }, [
+          el('span', { text: r === 1 ? '1.0× · Normal' : `${r}×` }),
+        ]),
+        el('span', { className: 'ss-up-menu-check' }, [createSvgIcon(doc, 'check', 15)]),
+      ])));
+      const speedSection = el('div', { className: 'ss-up-section', hidden: true }, [
+        stSpeedList,
+      ]);
+
+      const stTabButtons = [
+        { label: 'Captions', tab: 'captions' },
+        { label: 'Playback', tab: 'playback' },
+        { label: 'Controls', tab: 'controls' },
+      ].map((t) => el('button', { type: 'button', dataset: { settingsTab: t.tab }, text: t.label }));
+
+      const stTabCaptions = el('div', { className: 'ss-up-section' }, [
         el('div', { className: 'ss-up-cc-row' }, [
           el('span', { className: 'ss-up-cc-lbl', text: 'Font Size' }),
           el('div', { style: 'display:flex;align-items:center;gap:6px;' }, [ccSizeDown, ccSizeVal, ccSizeUp]),
@@ -4514,39 +5292,107 @@
         stSizeRange,
         el('div', { className: 'ss-up-cc-row' }, [
           el('span', { className: 'ss-up-cc-lbl', text: 'Color' }),
-          el('div', { style: 'display:flex;align-items:center;gap:8px;' }, stColorButtons),
+          el('div', { style: 'display:flex;align-items:center;gap:7px;' }, stColorButtons),
         ]),
-        el('span', { className: 'ss-up-cc-lbl', text: 'Subtitle Position' }),
-        el('div', { className: 'ss-up-seg' }, stPosButtons),
-        el('span', { className: 'ss-up-cc-lbl', text: 'Subtitle Backdrop' }),
-        el('div', { className: 'ss-up-seg two' }, stBackdropButtons),
-        el('span', { className: 'ss-up-cc-lbl', text: 'Video Fit' }),
-        el('div', { className: 'ss-up-seg' }, stFitButtons),
         el('div', { className: 'ss-up-cc-row' }, [
-          el('span', { className: 'ss-up-cc-lbl', text: 'Speed' }),
-          el('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' }, stSpeedButtons),
+          el('span', { className: 'ss-up-cc-lbl', text: 'Position' }),
+          el('div', { className: 'ss-up-seg', style: 'width:186px;' }, stPosButtons),
         ]),
-        el('span', { className: 'ss-up-cc-lbl', text: 'Volume Boost' }),
-        el('div', { className: 'ss-up-seg' }, stBoostButtons),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Backdrop' }),
+          el('div', { className: 'ss-up-seg two', style: 'width:186px;' }, stBackdropButtons),
+        ]),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Auto-Load English Sub' }),
+          el('div', { className: 'ss-up-seg two', style: 'width:128px;' }, stAutoLoadSubButtons),
+        ]),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Auto Best Subtitle' }),
+          el('div', { className: 'ss-up-seg two', style: 'width:128px;' }, stAutoBestSubButtons),
+        ]),
+      ]);
+
+      const stTabPlayback = el('div', { className: 'ss-up-section', hidden: true }, [
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Video Fit' }),
+          el('div', { className: 'ss-up-seg', style: 'width:196px;' }, stFitButtons),
+        ]),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Volume Boost' }),
+          el('div', { className: 'ss-up-seg', style: 'width:196px;' }, stBoostButtons),
+        ]),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Seek Skip' }),
+          el('div', { className: 'ss-up-seg four', style: 'width:196px;' }, stSeekStepButtons),
+        ]),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Orientation' }),
+          el('div', { className: 'ss-up-seg two', style: 'width:168px;', role: 'group', 'aria-label': 'Screen orientation' }, stOrientButtons),
+        ]),
+      ]);
+
+      const stTabControls = el('div', { className: 'ss-up-section', hidden: true }, [
         el('div', { className: 'ss-up-cc-row' }, [
           el('span', { className: 'ss-up-cc-lbl', text: 'Touch Gestures' }),
           el('div', { className: 'ss-up-seg two', style: 'width:128px;' }, stGestureButtons),
         ]),
         el('div', { className: 'ss-up-cc-row' }, [
-          el('span', { className: 'ss-up-cc-lbl', text: 'Auto Fullscreen Takeover' }),
+          el('span', { className: 'ss-up-cc-lbl', text: 'Auto Fullscreen' }),
           el('div', { className: 'ss-up-seg two', style: 'width:128px;' }, stAutoFsButtons),
         ]),
-        el('span', { className: 'ss-up-cc-lbl', text: 'Floating Expand Button' }),
-        el('div', { className: 'ss-up-seg' }, stPillModeButtons),
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Floating Button' }),
+          el('div', { className: 'ss-up-seg', style: 'width:196px;' }, stPillModeButtons),
+        ]),
+        el('div', { className: 'ss-up-kbd-row' }, [
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'F' }), 'Full']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'Space' }), 'Play']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'J/L' }), 'Skip']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'C' }), 'Subs']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'Q' }), 'Quality']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'I' }), 'Stats']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: '</>' }), 'Speed']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: '0-9' }), 'Jump']),
+        ]),
+      ]);
+
+      const statsCol1Lbl = el('span', { className: 'ss-up-stats-lbl', text: 'Quality' });
+      const statsCol1Val = el('span', { className: 'ss-up-stats-val', text: '—' });
+      const statsCol1Sub = el('span', { className: 'ss-up-stats-sub', text: '' });
+      const statsCol2Val = el('span', { className: 'ss-up-stats-val', text: '—' });
+      const statsCol3Val = el('span', { className: 'ss-up-stats-val', text: '0.0 %' });
+      const statsCol3Sub = el('span', { className: 'ss-up-stats-sub', text: '+0s ahead' });
+      const statsSrcLbl = el('span', { className: 'ss-up-stats-lbl', text: 'Stream URL' });
+      const statsSrcVal = el('span', { className: 'ss-up-stats-hash', text: '—' });
+      const statsCopyBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:24px;padding:0 9px;font-size:11px;', text: 'Copy' });
+      const statsSection = el('div', { className: 'ss-up-section', hidden: true }, [
+        el('div', { className: 'ss-up-stats-grid' }, [
+          el('div', { className: 'ss-up-stats-cell' }, [statsCol1Lbl, statsCol1Val, statsCol1Sub]),
+          el('div', { className: 'ss-up-stats-cell' }, [el('span', { className: 'ss-up-stats-lbl', text: 'Speed' }), statsCol2Val]),
+          el('div', { className: 'ss-up-stats-cell' }, [el('span', { className: 'ss-up-stats-lbl', text: 'Buffered' }), statsCol3Val, statsCol3Sub]),
+        ]),
+        el('div', { className: 'ss-up-stats-hash-box' }, [
+          statsSrcLbl,
+          el('div', { className: 'ss-up-stats-hash-row' }, [statsSrcVal, statsCopyBtn]),
+        ]),
+      ]);
+
+      const settingsSection = el('div', { className: 'ss-up-section', hidden: true }, [
+        el('div', { className: 'ss-up-seg', role: 'tablist', 'aria-label': 'Settings sections' }, stTabButtons),
+        stTabCaptions,
+        stTabPlayback,
+        stTabControls,
       ]);
 
       const ccPanel = el('div', { className: 'ss-up-cc-panel', hidden: true }, [
         el('div', { className: 'ss-up-panel-head' }, [
-          panelTitle,
-          panelCloseBtn,
+          el('div', { className: 'ss-up-panel-title-wrap' }, [panelTitle, panelBadge]),
+          el('div', { className: 'ss-up-panel-head-acts' }, [ccVisBtn, panelCloseBtn]),
         ]),
         subsSection,
         qualitySection,
+        speedSection,
+        statsSection,
         settingsSection,
       ]);
 
@@ -4581,32 +5427,46 @@
         topBar,
         titleSpan,
         resBtn,
+        resVal,
         speedBtn,
+        speedVal,
         lockBtn,
         ccBtn,
+        ccState,
+        statsBtn,
         settingsBtn,
         exitBtn,
         bottomBar,
+        seekRow,
         seekWrap,
         seekBuf,
         seekFill,
         seekThumb,
+        seekTip,
+        timeCur,
+        timeDur,
+        dock,
         playBtn,
         backBtn,
         fwdBtn,
-        timeLabel,
+        cuePrevBtnDock,
+        cueNextBtnDock,
         muteBtn,
         volRange,
+        volWrap,
         fsBtn,
         resumeBtn,
         unlockBtn,
         ccPanel,
         panelTitle,
+        panelBadge,
+        ccVisBtn,
         panelCloseBtn,
         subsSection,
         ytCcBox,
         ytCcStatus,
         ytCcRow,
+        ytCcQuickRow,
         lastYtSig: '',
         cuePreviewBox,
         cuePreviewTs,
@@ -4614,12 +5474,30 @@
         cuePrevBtn,
         cueNextBtn,
         qualitySection,
+        speedSection,
+        statsSection,
+        statsCol1Lbl,
+        statsCol1Val,
+        statsCol1Sub,
+        statsCol2Val,
+        statsCol3Val,
+        statsCol3Sub,
+        statsSrcLbl,
+        statsSrcVal,
+        statsCopyBtn,
+        lastStatsPollAt: 0,
+        stSpeedList,
         settingsSection,
+        stTabButtons,
+        stTabCaptions,
+        stTabPlayback,
+        stTabControls,
         stQualitySource,
         stQualityVal,
         stQualityRow,
         lastQualitySig: '',
         ccDelayVal,
+        ccDelayResetBtn,
         ccDelayButtons,
         ccSizeVal,
         ccSizeDown,
@@ -4633,6 +5511,10 @@
         stBoostButtons,
         stGestureButtons,
         stAutoFsButtons,
+        stOrientButtons,
+        stAutoBestSubButtons,
+        stAutoLoadSubButtons,
+        stSeekStepButtons,
         stPillModeButtons,
         ccFileBtn,
         ccSearchToggleBtn,
@@ -4766,6 +5648,25 @@
       }
     },
 
+    autoLoadNativeTextTrack() {
+      if (this.settings.autoLoadSub === false || overlayState.active) return false;
+      const v = this.video;
+      if (!v || !v.textTracks || !v.textTracks.length) return false;
+      const tracks = Array.from(v.textTracks).filter((t) => t && (t.kind === 'subtitles' || t.kind === 'captions'));
+      if (!tracks.length) return false;
+      const enTrack = tracks.find((t) => /^(en|eng|english)/i.test(String(t.language || t.label || ''))) || tracks[0];
+      if (!enTrack) return false;
+      try {
+        for (const t of tracks) {
+          if (t !== enTrack && t.mode === 'showing') t.mode = 'disabled';
+        }
+        enTrack.mode = 'showing';
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+
     refreshYouTubeCaptions(autoAttachIfActive = false) {
       if (!isYouTubeHost()) {
         this.ytTracks = [];
@@ -4780,6 +5681,19 @@
             || this.ytTracks[0];
           if (matched) {
             this.selectYouTubeCaption(matched, active.tlang || '', true);
+          }
+          return;
+        }
+        if (this.settings.autoLoadSub !== false) {
+          const manualEn = this.ytTracks.find((t) => t.lang === 'en' && !t.isAuto);
+          const autoEn = this.ytTracks.find((t) => t.lang === 'en');
+          if (manualEn || autoEn) {
+            this.selectYouTubeCaption(manualEn || autoEn, '', true);
+            return;
+          }
+          const translatable = this.ytTracks.find((t) => t.isTranslatable);
+          if (translatable) {
+            this.selectYouTubeCaption(translatable, 'en', true);
           }
         }
       }
@@ -4851,13 +5765,16 @@
         this.ui.lastYtSig = '';
       }
       this.refreshYouTubeCaptions(false);
-      // If user had YouTube CC active before autoplay, try restoring same language on the next video
+      // If user had YouTube CC active before autoplay, try restoring same language on the next video;
+      // otherwise auto-load English if autoLoadSub is enabled.
       if (prevSelected && this.ytTracks.length) {
         const parts = prevSelected.split(':');
-        const prevTlang = parts.length > 1 ? parts[parts.length - 1] : '';
-        const prefLang = overlayState.settings.searchLang || 'en';
-        const match = this.ytTracks.find((t) => t.lang === prefLang) || this.ytTracks[0];
-        if (match) this.selectYouTubeCaption(match, prevTlang, true);
+        const lang = parts[0] || '';
+        const tlang = parts[1] || '';
+        const matched = this.ytTracks.find((t) => t.vssId === lang || t.lang === lang) || this.ytTracks[0];
+        if (matched) this.selectYouTubeCaption(matched, tlang, true);
+      } else if (this.settings.autoLoadSub !== false && this.ytTracks.length) {
+        this.refreshYouTubeCaptions(true);
       }
       this.renderUi();
     },
@@ -5073,12 +5990,21 @@
     togglePlay() {
       const v = this.video;
       if (!v) return;
+      const yt = isYouTubeHost() ? getYouTubePlayer(this.doc || document) : null;
       if (v.paused || v.ended) {
-        const p = typeof v.play === 'function' ? v.play() : null;
-        if (p && typeof p.catch === 'function') p.catch(() => {});
+        if (yt && typeof yt.playVideo === 'function') {
+          try { yt.playVideo(); } catch (_) { /* ignore */ }
+        }
+        if (v.paused && typeof v.play === 'function') {
+          const p = v.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        }
         this.showToast('Play');
       } else {
-        if (typeof v.pause === 'function') v.pause();
+        if (yt && typeof yt.pauseVideo === 'function') {
+          try { yt.pauseVideo(); } catch (_) { /* ignore */ }
+        }
+        if (!v.paused && typeof v.pause === 'function') v.pause();
         this.showToast('Pause');
       }
       this.showHud(true);
@@ -5108,16 +6034,29 @@
       this.scheduleHudHide();
     },
 
-    cycleSpeed() {
-      const cur = Number(this.settings.playerSpeed) || 1;
-      const idx = PLAYER_RATES.findIndex((r) => Math.abs(r - cur) < 0.01);
-      const next = PLAYER_RATES[(idx + 1) % PLAYER_RATES.length];
+    setSpeed(rate) {
+      const next = clamp(Number(rate) || 1, 0.5, 2.0, 1);
       this.settings = saveSettings({ ...this.settings, playerSpeed: next });
       if (IS_TOP) topController.applySettingsFromExternal({ playerSpeed: next });
       try { if (this.video) this.video.playbackRate = next; } catch (_) { /* ignore */ }
       this.showToast(`${next}×`);
       this.renderUi();
       this.scheduleHudHide();
+    },
+
+    stepSpeed(dir) {
+      const cur = Number(this.settings.playerSpeed) || 1;
+      let idx = PLAYER_RATES.findIndex((r) => Math.abs(r - cur) < 0.01);
+      if (idx === -1) idx = PLAYER_RATES.indexOf(1);
+      const nextIdx = clamp(idx + (dir > 0 ? 1 : -1), 0, PLAYER_RATES.length - 1, idx);
+      this.setSpeed(PLAYER_RATES[nextIdx]);
+    },
+
+    cycleSpeed() {
+      const cur = Number(this.settings.playerSpeed) || 1;
+      const idx = PLAYER_RATES.findIndex((r) => Math.abs(r - cur) < 0.01);
+      const next = PLAYER_RATES[(idx + 1) % PLAYER_RATES.length];
+      this.setSpeed(next);
     },
 
     toggleMute() {
@@ -5166,7 +6105,7 @@
 
     renderSubtitle(text, dir = 'auto') {
       if (!this.ui) return;
-      const clean = String(text || '').trim();
+      const clean = this.subsHidden ? '' : dedupeSubtitleText(text);
       if (!clean) {
         this.ui.subsBox.hidden = true;
         if (this.lastSubText !== '') {
@@ -5182,20 +6121,36 @@
         this.ui.subText.setAttribute('dir', dir);
       }
       const s = overlayState.settings;
-      this.ui.subsBox.style.fontSize = s.fontSize + 'px';
+      const fontPx = this.displayFontSize();
+      const portraitUi = this.isPortraitUi();
+      this.ui.subsBox.style.fontSize = fontPx + 'px';
       this.ui.subsBox.style.color = s.textColor || '#ffffff';
       this.ui.subsBox.classList.toggle('box', s.backdrop === 'box');
       if (s.position === 'top') {
-        this.ui.subsBox.style.top = '12%';
+        this.ui.subsBox.style.top = portraitUi ? '10%' : '12%';
         this.ui.subsBox.style.bottom = '';
         this.ui.subsBox.style.transform = 'translateX(-50%)';
       } else if (s.position === 'middle') {
-        this.ui.subsBox.style.top = '50%';
+        this.ui.subsBox.style.top = portraitUi ? '42%' : '50%';
         this.ui.subsBox.style.bottom = '';
         this.ui.subsBox.style.transform = 'translate(-50%, -50%)';
       } else {
+        // force-landscape shell height ≈ phone width (~360–430px); keep clearance tight.
+        const shell = this.ui.shell;
+        const forceLand = Boolean(shell && shell.classList.contains('force-landscape'));
+        const forcePort = Boolean(shell && shell.classList.contains('force-portrait'));
+        let hudClearance;
+        if (forceLand) {
+          hudClearance = this.hudVisible && !this.locked ? '74px' : '16px';
+        } else if (forcePort) {
+          hudClearance = this.hudVisible && !this.locked ? '118px' : '20px';
+        } else if (portraitUi) {
+          hudClearance = this.hudVisible && !this.locked ? '126px' : '24px';
+        } else {
+          hudClearance = this.hudVisible && !this.locked ? '94px' : '24px';
+        }
         this.ui.subsBox.style.top = '';
-        this.ui.subsBox.style.bottom = this.hudVisible && !this.locked ? '84px' : '24px';
+        this.ui.subsBox.style.bottom = hudClearance;
         this.ui.subsBox.style.transform = 'translateX(-50%)';
       }
       this.ui.subsBox.hidden = false;
@@ -5218,7 +6173,8 @@
         }
       } catch (_) { /* ignore */ }
       u.seekBuf.style.width = bufPct.toFixed(2) + '%';
-      u.timeLabel.textContent = `${formatClockTime(cur)} / ${formatClockTime(dur)}`;
+      if (u.timeCur) u.timeCur.textContent = formatClockTime(cur);
+      if (u.timeDur) u.timeDur.textContent = formatClockTime(dur);
 
       // Keep active resolution chip synced on adaptive stream switches without rebuilding controls
       const dimsKey = `${Number(v.videoWidth) || 0}x${Number(v.videoHeight) || 0}`;
@@ -5243,10 +6199,28 @@
         }
       }
 
-      // Live Cue Preview in open CC panel
+      // Live Cue Preview in open CC panel / Live Statistics refresh
       if (this.ccOpen && this.panelTab === 'subs') {
         this.syncCuePreview();
+      } else if (this.ccOpen && this.panelTab === 'stats' && now - (u.lastStatsPollAt || 0) >= 800) {
+        u.lastStatsPollAt = now;
+        this.syncStatsUi();
       }
+    },
+
+    syncStatsUi() {
+      const u = this.ui;
+      const v = this.video;
+      if (!u || !v) return;
+      const stats = collectVideoStats(u.doc, v);
+      u.statsCol1Lbl.textContent = stats.dimsText ? `Quality (${stats.dimsText})` : 'Quality';
+      u.statsCol1Val.textContent = stats.qualityText;
+      u.statsCol1Sub.textContent = stats.droppedText;
+      u.statsCol2Val.textContent = stats.speedText;
+      u.statsCol3Val.textContent = stats.bufferedText;
+      u.statsCol3Sub.textContent = stats.bufferAheadText;
+      u.statsSrcLbl.textContent = stats.sourceLabel;
+      u.statsSrcVal.textContent = stats.sourceValue;
     },
 
     syncQualityUi(includePanel) {
@@ -5256,28 +6230,42 @@
       const doc = u.doc;
       const qCtrl = detectQualityController(doc, v);
       const chipText = qCtrl.chipLabel || qCtrl.badge || 'Res';
-      if (u.resBtn.textContent !== chipText) u.resBtn.textContent = chipText;
+      if (u.resVal) {
+        if (u.resVal.textContent !== chipText) u.resVal.textContent = chipText;
+      } else if (u.resBtn && u.resBtn.textContent !== chipText) {
+        u.resBtn.textContent = chipText;
+      }
       const nextTitle = `Resolution: ${qCtrl.badge || chipText}`;
       if (u.resBtn.title !== nextTitle) u.resBtn.title = nextTitle;
       u.resBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'quality');
 
       if (!includePanel) return;
 
-      u.stQualitySource.textContent = qCtrl.source ? `${qCtrl.source} · Active` : 'Active';
+      u.stQualitySource.textContent = qCtrl.source || 'Stream';
       u.stQualityVal.textContent = qCtrl.badge || chipText;
+      if (this.panelTab === 'quality' && u.panelBadge) {
+        u.panelBadge.textContent = qCtrl.source || 'Stream';
+        u.panelBadge.hidden = false;
+      }
       const sig = `${qCtrl.source}:${qCtrl.options.map((o) => `${o.id}=${o.label}`).join(',')}`;
       if (u.lastQualitySig !== sig) {
         u.lastQualitySig = sig;
         u.stQualityRow.textContent = '';
         if (qCtrl.options.length && typeof qCtrl.setQuality === 'function') {
           for (const opt of qCtrl.options) {
+            const tag = /4k|2160|1440|8k|4320/i.test(opt.label)
+              ? '4K'
+              : (/1080|720/i.test(opt.label) ? 'HD' : '');
+            const left = createUiEl(doc, 'span', { className: 'ss-up-menu-left' }, [
+              createUiEl(doc, 'span', { text: opt.label }),
+              tag ? createUiEl(doc, 'span', { className: 'ss-up-menu-tag', text: tag }) : null,
+            ]);
+            const check = createUiEl(doc, 'span', { className: 'ss-up-menu-check' }, [createSvgIcon(doc, 'check', 15)]);
             const qb = createUiEl(doc, 'button', {
               type: 'button',
-              className: 'ss-up-chip-btn',
-              style: 'height:32px;padding:0 11px;font-size:12px;',
+              className: 'ss-up-menu-item',
               dataset: { qualityId: opt.id },
-              text: opt.label,
-            });
+            }, [left, check]);
             qb.addEventListener('click', (e) => {
               e.stopPropagation();
               const liveCtrl = detectQualityController(doc, v);
@@ -5294,6 +6282,7 @@
         } else {
           u.stQualityRow.appendChild(createUiEl(doc, 'span', {
             className: 'ss-up-cc-lbl',
+            style: 'padding:6px 4px;',
             text: 'Fixed by site',
           }));
         }
@@ -5311,10 +6300,21 @@
 
       u.titleSpan.textContent = this.getTitleLabel();
       const fit = PLAYER_FITS.has(this.settings.playerFit) ? this.settings.playerFit : 'contain';
-      u.speedBtn.textContent = `${Number(this.settings.playerSpeed) || 1}×`;
+      const speedNum = String(Number(this.settings.playerSpeed) || 1);
+      const speedLabel = `${speedNum.includes('.') ? speedNum : speedNum + '.0'}×`;
+      if (u.speedVal) u.speedVal.textContent = speedLabel;
+      else u.speedBtn.textContent = speedLabel;
       u.lockBtn.classList.toggle('active', this.locked);
       u.ccBtn.classList.toggle('active', (this.ccOpen && this.panelTab === 'subs') || overlayState.active || this.ytDomMirrorActive);
+      if (u.ccState) {
+        const ccOn = Boolean(overlayState.active || this.ytDomMirrorActive);
+        const ccTxt = ccOn ? 'On' : 'Off';
+        if (u.ccState.textContent !== ccTxt) u.ccState.textContent = ccTxt;
+      }
       u.settingsBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'settings');
+      u.resBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'quality');
+      u.speedBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'speed');
+      u.statsBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'stats');
 
       u.topBar.classList.toggle('hidden-hud', !this.hudVisible || this.locked);
       u.bottomBar.classList.toggle('hidden-hud', !this.hudVisible || this.locked);
@@ -5324,18 +6324,49 @@
         if (!u.resumeBtn.hidden) u.resumeBtn.textContent = `Resume ${formatClockTime(this.resumeOfferTime)}`;
       }
       u.ccPanel.hidden = !this.ccOpen || this.locked;
+      u.ccPanel.classList.toggle('compact', this.panelTab === 'quality' || this.panelTab === 'speed');
       u.panelTitle.textContent = this.panelTab === 'settings'
         ? 'Settings'
-        : (this.panelTab === 'quality' ? 'Resolution' : 'Subtitles');
+        : (this.panelTab === 'quality'
+          ? 'Resolution'
+          : (this.panelTab === 'speed'
+            ? 'Playback Speed'
+            : (this.panelTab === 'stats' ? 'Statistics' : 'Subtitles')));
+      if (this.panelTab === 'quality') {
+        u.panelBadge.textContent = u.stQualitySource.textContent || 'Stream';
+        u.panelBadge.hidden = false;
+      } else {
+        u.panelBadge.hidden = true;
+      }
+      const hasActiveSubs = Boolean(overlayState.active || this.ytDomMirrorActive);
+      u.ccVisBtn.hidden = !(this.panelTab === 'subs' && hasActiveSubs);
+      u.ccVisBtn.textContent = this.subsHidden ? 'Show' : 'Hide';
+      u.ccVisBtn.classList.toggle('active', !this.subsHidden && hasActiveSubs);
+
       u.subsSection.hidden = this.panelTab !== 'subs';
       u.qualitySection.hidden = this.panelTab !== 'quality';
+      u.speedSection.hidden = this.panelTab !== 'speed';
+      u.statsSection.hidden = this.panelTab !== 'stats';
       u.settingsSection.hidden = this.panelTab !== 'settings';
+      if (this.ccOpen && this.panelTab === 'stats') this.syncStatsUi();
+      const activeStTab = this.settingsTab || 'captions';
+      for (const tb of u.stTabButtons) {
+        tb.classList.toggle('active', tb.dataset.settingsTab === activeStTab);
+      }
+      u.stTabCaptions.hidden = activeStTab !== 'captions';
+      u.stTabPlayback.hidden = activeStTab !== 'playback';
+      u.stTabControls.hidden = activeStTab !== 'controls';
 
       const playing = !v.paused && !v.ended;
-      u.playBtn.replaceChildren(createSvgIcon(doc, playing ? 'pause' : 'play', 18));
-      u.muteBtn.replaceChildren(createSvgIcon(doc, v.muted || v.volume === 0 ? 'mute' : 'volume', 17));
+      u.playBtn.replaceChildren(createSvgIcon(doc, playing ? 'pause' : 'play', 22));
+      u.muteBtn.replaceChildren(createSvgIcon(doc, v.muted || v.volume === 0 ? 'mute' : 'volume', 20));
       u.volRange.value = String(v.muted ? 0 : clamp(v.volume, 0, 1, 1));
-      u.fsBtn.replaceChildren(createSvgIcon(doc, getFullscreenElement(doc) ? 'exitfs' : 'fullscreen', 17));
+      u.volRange.style.setProperty('--vol', `${Math.round((v.muted ? 0 : clamp(v.volume, 0, 1, 1)) * 100)}%`);
+      u.fsBtn.replaceChildren(createSvgIcon(doc, getFullscreenElement(doc) ? 'exitfs' : 'fullscreen', 22));
+
+      const hasCues = Boolean(overlayState.active && overlayState.cues && overlayState.cues.length);
+      if (u.cuePrevBtnDock) u.cuePrevBtnDock.hidden = !hasCues;
+      if (u.cueNextBtnDock) u.cueNextBtnDock.hidden = !hasCues;
 
       // Subtitles tab fields
       if (isYouTubeHost()) {
@@ -5348,57 +6379,52 @@
         if (u.lastYtSig !== ytSig) {
           u.lastYtSig = ytSig;
           u.ytCcRow.textContent = '';
+          u.ytCcQuickRow.textContent = '';
           if (this.ytTracks.length) {
-            for (const tr of this.ytTracks.slice(0, 6)) {
+            for (const tr of this.ytTracks.slice(0, 8)) {
               const btn = createUiEl(doc, 'button', {
                 type: 'button',
-                className: 'ss-up-chip-btn',
-                style: 'height:29px;padding:0 9px;font-size:11.5px;',
+                className: 'ss-up-menu-item',
                 dataset: { ytKey: tr.vssId },
-                text: tr.label,
-              });
+              }, [
+                createUiEl(doc, 'span', { className: 'ss-up-menu-left' }, [createUiEl(doc, 'span', { text: tr.label })]),
+                createUiEl(doc, 'span', { className: 'ss-up-menu-check' }, [createSvgIcon(doc, 'check', 15)]),
+              ]);
               btn.addEventListener('click', (e) => { e.stopPropagation(); this.selectYouTubeCaption(tr, ''); });
               u.ytCcRow.appendChild(btn);
-            }
-            const baseTr = this.ytTracks[0];
-            if (baseTr && baseTr.isTranslatable) {
-              if (!this.ytTracks.some((t) => t.lang === 'en')) {
-                const toEn = createUiEl(doc, 'button', {
-                  type: 'button',
-                  className: 'ss-up-chip-btn',
-                  style: 'height:29px;padding:0 9px;font-size:11.5px;',
-                  dataset: { ytKey: `${baseTr.vssId}:en` },
-                  text: '→ EN',
-                });
-                toEn.addEventListener('click', (e) => { e.stopPropagation(); this.selectYouTubeCaption(baseTr, 'en'); });
-                u.ytCcRow.appendChild(toEn);
-              }
-              if (!this.ytTracks.some((t) => t.lang === 'tl' || t.lang === 'fil')) {
-                const toFil = createUiEl(doc, 'button', {
-                  type: 'button',
-                  className: 'ss-up-chip-btn',
-                  style: 'height:29px;padding:0 9px;font-size:11.5px;',
-                  dataset: { ytKey: `${baseTr.vssId}:tl` },
-                  text: '→ FIL',
-                });
-                toFil.addEventListener('click', (e) => { e.stopPropagation(); this.selectYouTubeCaption(baseTr, 'tl'); });
-                u.ytCcRow.appendChild(toFil);
-              }
             }
             const offBtn = createUiEl(doc, 'button', {
               type: 'button',
               className: 'ss-up-chip-btn',
-              style: 'height:29px;padding:0 9px;font-size:11.5px;',
               dataset: { ytKey: '' },
               text: 'Off',
             });
             offBtn.addEventListener('click', (e) => { e.stopPropagation(); this.clearYouTubeCaption(); });
-            u.ytCcRow.appendChild(offBtn);
+            u.ytCcQuickRow.appendChild(offBtn);
+
+            const baseTr = this.ytTracks[0];
+            if (baseTr && baseTr.isTranslatable) {
+              const wantFil = !this.ytTracks.some((t) => t.lang === 'tl' || t.lang === 'fil');
+              const trLang = wantFil ? 'tl' : (!this.ytTracks.some((t) => t.lang === 'en') ? 'en' : '');
+              if (trLang) {
+                const trBtn = createUiEl(doc, 'button', {
+                  type: 'button',
+                  className: 'ss-up-chip-btn',
+                  dataset: { ytKey: `${baseTr.vssId}:${trLang}` },
+                  text: trLang === 'tl' ? 'Translate → FIL' : 'Translate → EN',
+                });
+                trBtn.addEventListener('click', (e) => { e.stopPropagation(); this.selectYouTubeCaption(baseTr, trLang); });
+                u.ytCcQuickRow.appendChild(trBtn);
+              }
+            }
           } else {
             u.ytCcRow.appendChild(createUiEl(doc, 'span', { className: 'ss-up-cc-lbl', text: 'No YouTube captions on this video' }));
           }
         }
         for (const qb of u.ytCcRow.querySelectorAll('[data-yt-key]')) {
+          qb.classList.toggle('active', qb.dataset.ytKey === this.ytSelectedKey);
+        }
+        for (const qb of u.ytCcQuickRow.querySelectorAll('[data-yt-key]')) {
           qb.classList.toggle('active', qb.dataset.ytKey === this.ytSelectedKey);
         }
       } else {
@@ -5460,7 +6486,7 @@
         btn.classList.toggle('active', btn.dataset.fit === fit);
       }
       const curSpeed = Number(this.settings.playerSpeed) || 1;
-      for (const btn of u.stSpeedButtons) {
+      for (const btn of u.stSpeedList.querySelectorAll('[data-rate]')) {
         btn.classList.toggle('active', Math.abs(Number(btn.dataset.rate) - curSpeed) < 0.01);
       }
       const curBoost = Number(this.settings.volumeBoost) || 1;
@@ -5472,6 +6498,36 @@
       }
       for (const btn of u.stAutoFsButtons) {
         btn.classList.toggle('active', (btn.dataset.takeover === 'on') === Boolean(this.settings.autoTakeoverFullscreen));
+      }
+      for (const btn of u.stAutoLoadSubButtons) {
+        btn.classList.toggle('active', (btn.dataset.autoLoad === 'on') === (this.settings.autoLoadSub !== false));
+      }
+      for (const btn of u.stAutoBestSubButtons) {
+        btn.classList.toggle('active', (btn.dataset.autoBest === 'on') === shouldAutoSelectBestSub(this.settings));
+      }
+      const seekStep = getSeekStepS(this.settings);
+      for (const btn of u.stSeekStepButtons) {
+        btn.classList.toggle('active', Number(btn.dataset.seekStep) === seekStep);
+      }
+      if (u.backBtn) {
+        const backNum = u.backBtn.querySelector('.ss-up-skip-num');
+        if (!backNum || backNum.textContent !== String(seekStep)) {
+          u.backBtn.replaceChildren(createSkipButtonContent(doc, 'back', seekStep));
+        }
+        u.backBtn.title = `Seek back ${seekStep}s`;
+        u.backBtn.setAttribute('aria-label', `Seek back ${seekStep}s`);
+      }
+      if (u.fwdBtn) {
+        const fwdNum = u.fwdBtn.querySelector('.ss-up-skip-num');
+        if (!fwdNum || fwdNum.textContent !== String(seekStep)) {
+          u.fwdBtn.replaceChildren(createSkipButtonContent(doc, 'fwd', seekStep));
+        }
+        u.fwdBtn.title = `Seek forward ${seekStep}s`;
+        u.fwdBtn.setAttribute('aria-label', `Seek forward ${seekStep}s`);
+      }
+      if (u.stOrientButtons) {
+        const curOrient = this.screenOrientation === 'portrait' ? 'portrait' : 'landscape';
+        for (const btn of u.stOrientButtons) btn.classList.toggle('active', btn.dataset.orient === curOrient);
       }
       for (const btn of u.stPillModeButtons) {
         btn.classList.toggle('active', btn.dataset.pillMode === this.settings.pillMode);
@@ -5533,7 +6589,7 @@
       this.renderUi();
       try {
         const detail = await inspectSubtitleCatResult(result, pref);
-        if (detail.picked) {
+        if (shouldAutoSelectBestSub(this.settings) && detail.picked) {
           const downloaded = await downloadSubtitleCatTrack(detail.picked);
           this.applyDownloadedCc(downloaded);
           return;
@@ -5562,7 +6618,7 @@
           return;
         }
         this.searchFallback = { provider: 'opensubs', title: `${item.title}${epTag}`, readyTracks: res.readyTracks };
-        if (res.picked) {
+        if (shouldAutoSelectBestSub(this.settings) && res.picked) {
           const downloaded = await downloadSubtitleCatTrack(res.picked);
           this.applyDownloadedCc(downloaded, true);
           this.searchStatus = `Loaded ${res.picked.label} (${res.readyTracks.length} tracks — tap another if out of sync)`;
@@ -5606,6 +6662,10 @@
       }
       if (IS_TOP) {
         topController.loadSubtitleText(downloaded.fileName, downloaded.text, false, true);
+        if (this.active && !overlayState.active && downloaded && Array.isArray(downloaded.cues) && downloaded.cues.length) {
+          startOverlaySession(downloaded.cues, overlayState.settings);
+          renderOverlayTick();
+        }
       } else {
         startOverlaySession(downloaded.cues, overlayState.settings);
         postToTop({ type: 'frame:subtitle-loaded', frameId: FRAME_ID, fileName: downloaded.fileName, text: downloaded.text });
@@ -5640,7 +6700,71 @@
         this.showHud(true);
         this.renderUi();
       });
-      addListen(u.speedBtn, 'click', (e) => { e.stopPropagation(); this.cycleSpeed(); });
+      addListen(u.statsBtn, 'click', (e) => {
+        e.stopPropagation();
+        if (this.ccOpen && this.panelTab === 'stats') {
+          this.ccOpen = false;
+        } else {
+          this.panelTab = 'stats';
+          this.ccOpen = true;
+          this.syncStatsUi();
+        }
+        this.showHud(true);
+        this.renderUi();
+      });
+      addListen(u.statsCopyBtn, 'click', (e) => {
+        e.stopPropagation();
+        const stats = collectVideoStats(doc, v);
+        if (copyTextToClipboard(stats.sourceValue)) {
+          u.statsCopyBtn.textContent = 'Copied';
+          this.showToast(`Copied ${stats.sourceLabel}`);
+          setTimeout(() => {
+            if (this.ui && this.ui.statsCopyBtn) this.ui.statsCopyBtn.textContent = 'Copy';
+          }, 1400);
+        }
+      });
+      addListen(u.speedBtn, 'click', (e) => {
+        e.stopPropagation();
+        if (this.ccOpen && this.panelTab === 'speed') {
+          this.ccOpen = false;
+        } else {
+          this.panelTab = 'speed';
+          this.ccOpen = true;
+        }
+        this.showHud(true);
+        this.renderUi();
+      });
+      for (const btn of u.stSpeedList.querySelectorAll('[data-rate]')) {
+        addListen(btn, 'click', (e) => {
+          e.stopPropagation();
+          this.setSpeed(Number(btn.dataset.rate) || 1);
+          this.ccOpen = false;
+          this.renderUi();
+        });
+      }
+      for (const btn of u.stTabButtons) {
+        addListen(btn, 'click', (e) => {
+          e.stopPropagation();
+          this.settingsTab = btn.dataset.settingsTab || 'captions';
+          this.renderUi();
+        });
+      }
+      addListen(u.ccVisBtn, 'click', (e) => {
+        e.stopPropagation();
+        this.subsHidden = !this.subsHidden;
+        if (this.subsHidden) this.renderSubtitle('', 'auto');
+        else if (overlayState.active) renderOverlayTick();
+        this.showToast(this.subsHidden ? 'Subtitles Hidden' : 'Subtitles Visible');
+        this.renderUi();
+      });
+      addListen(u.ccDelayResetBtn, 'click', (e) => {
+        e.stopPropagation();
+        this.updateSubSettings({ delayMs: 0 });
+      });
+      // Blur dock buttons after click so Spacebar never re-triggers a focused button
+      [u.playBtn, u.backBtn, u.fwdBtn, u.cuePrevBtnDock, u.cueNextBtnDock, u.muteBtn, u.ccBtn, u.speedBtn, u.resBtn, u.statsBtn, u.settingsBtn, u.fsBtn].forEach((btn) => {
+        if (btn) addListen(btn, 'click', () => { if (typeof btn.blur === 'function') btn.blur(); });
+      });
       addListen(u.lockBtn, 'click', (e) => {
         e.stopPropagation();
         this.locked = true;
@@ -5668,6 +6792,8 @@
       });
       addListen(u.cuePrevBtn, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(-1); });
       addListen(u.cueNextBtn, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(1); });
+      addListen(u.cuePrevBtnDock, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(-1); });
+      addListen(u.cueNextBtnDock, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(1); });
       addListen(u.ccBtn, 'click', (e) => {
         e.stopPropagation();
         if (this.ccOpen && this.panelTab === 'subs') {
@@ -5697,14 +6823,29 @@
         this.scheduleHudHide();
       });
       addListen(u.playBtn, 'click', (e) => { e.stopPropagation(); this.togglePlay(); });
-      addListen(u.backBtn, 'click', (e) => { e.stopPropagation(); this.seekBy(-10); });
-      addListen(u.fwdBtn, 'click', (e) => { e.stopPropagation(); this.seekBy(10); });
+      addListen(u.backBtn, 'click', (e) => {
+        e.stopPropagation();
+        this.seekBy(-getSeekStepS(this.settings));
+      });
+      addListen(u.fwdBtn, 'click', (e) => {
+        e.stopPropagation();
+        this.seekBy(getSeekStepS(this.settings));
+      });
       addListen(u.muteBtn, 'click', (e) => { e.stopPropagation(); this.toggleMute(); });
       addListen(u.volRange, 'input', () => {
         v.muted = false;
         v.volume = clamp(u.volRange.value, 0, 1, 1);
         this.renderUi();
       });
+      for (const btn of (u.stOrientButtons || [])) {
+        addListen(btn, 'click', (e) => {
+          e.stopPropagation();
+          const want = btn.dataset.orient === 'portrait' ? 'portrait' : 'landscape';
+          if ((this.screenOrientation === 'portrait' ? 'portrait' : 'landscape') !== want) this.toggleScreenOrientation();
+          this.showHud(true);
+          this.renderUi();
+        });
+      }
       addListen(u.fsBtn, 'click', (e) => { e.stopPropagation(); this.toggleFullscreen(); });
 
       // CC Popover actions
@@ -5786,6 +6927,34 @@
         addListen(btn, 'click', (e) => {
           e.stopPropagation();
           this.updateSubSettings({ autoTakeoverFullscreen: btn.dataset.takeover === 'on' });
+        });
+      }
+      for (const btn of u.stAutoLoadSubButtons) {
+        addListen(btn, 'click', (e) => {
+          e.stopPropagation();
+          const enabled = btn.dataset.autoLoad === 'on';
+          this.updateSubSettings({ autoLoadSub: enabled });
+          if (enabled && isYouTubeHost() && !overlayState.active) {
+            this.refreshYouTubeCaptions(true);
+          } else if (enabled && !isYouTubeHost() && !overlayState.active) {
+            this.autoLoadNativeTextTrack();
+          }
+        });
+      }
+      for (const btn of u.stAutoBestSubButtons) {
+        addListen(btn, 'click', (e) => {
+          e.stopPropagation();
+          this.updateSubSettings({ autoSelectBestSub: btn.dataset.autoBest === 'on' });
+          this.showToast(btn.dataset.autoBest === 'on' ? 'Auto Best Sub On' : 'Auto Best Sub Off');
+        });
+      }
+      for (const btn of u.stSeekStepButtons) {
+        addListen(btn, 'click', (e) => {
+          e.stopPropagation();
+          const step = Math.round(Number(btn.dataset.seekStep) || 10);
+          if (!SEEK_STEPS.has(step)) return;
+          this.updateSubSettings({ seekStepS: step });
+          this.showToast(`Seek ±${step}s`);
         });
       }
       for (const btn of u.stPillModeButtons) {
@@ -5870,7 +7039,21 @@
         this.renderUi();
       });
 
-      // Seekbar pointer scrubbing
+      // Seekbar pointer scrubbing + hover timestamp pill
+      const updateSeekTip = (clientX) => {
+        if (!u.seekTip) return;
+        const dur = Number(v.duration);
+        if (!Number.isFinite(dur) || dur <= 0) {
+          u.seekTip.hidden = true;
+          return;
+        }
+        const rect = u.seekWrap.getBoundingClientRect();
+        if (!rect || rect.width <= 0) return;
+        const ratio = clamp((clientX - rect.left) / rect.width, 0, 1, 0);
+        u.seekTip.textContent = formatClockTime(ratio * dur);
+        u.seekTip.style.left = (ratio * 100).toFixed(2) + '%';
+        u.seekTip.hidden = false;
+      };
       const seekToClientX = (clientX) => {
         const dur = Number(v.duration);
         if (!Number.isFinite(dur) || dur <= 0) return;
@@ -5887,12 +7070,18 @@
         this.seeking = true;
         try { u.seekWrap.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
         seekToClientX(e.clientX);
+        updateSeekTip(e.clientX);
       });
       addListen(u.seekWrap, 'pointermove', (e) => {
+        updateSeekTip(e.clientX);
         if (!this.seeking) return;
         seekToClientX(e.clientX);
       });
+      addListen(u.seekWrap, 'pointerleave', () => {
+        if (!this.seeking && u.seekTip) u.seekTip.hidden = true;
+      });
       const finishSeek = () => {
+        if (u.seekTip) u.seekTip.hidden = true;
         if (!this.seeking) return;
         this.seeking = false;
         this.scheduleHudHide();
@@ -5945,11 +7134,16 @@
 
       addListen(u.gestures, 'pointermove', (e) => {
         if (gPointerId === null || e.pointerId !== gPointerId || gMode === 'locked' || gMode === 'hold2x') return;
-        const dx = e.clientX - gStartX;
-        const dy = e.clientY - gStartY;
+        const rawDx = e.clientX - gStartX;
+        const rawDy = e.clientY - gStartY;
         const rect = u.gestures.getBoundingClientRect();
-        const width = Math.max(240, rect.width || window.innerWidth || 360);
-        const height = Math.max(200, rect.height || window.innerHeight || 640);
+        const forceLand = Boolean(u.shell && u.shell.classList.contains('force-landscape'));
+        const forcePort = Boolean(u.shell && u.shell.classList.contains('force-portrait'));
+        const dx = forceLand ? rawDy : (forcePort ? -rawDy : rawDx);
+        const dy = forceLand ? -rawDx : (forcePort ? rawDx : rawDy);
+        const width = Math.max(240, (forceLand || forcePort ? rect.height : rect.width) || window.innerWidth || 360);
+        const height = Math.max(200, (forceLand || forcePort ? rect.width : rect.height) || window.innerHeight || 640);
+        const isLandscape = width > height;
 
         if (gMode === 'pending') {
           if (Math.hypot(dx, dy) < 16) return;
@@ -5958,7 +7152,9 @@
             gMode = 'scrub';
             gStartVal = Number(v.currentTime) || 0;
           } else {
-            const isLeft = (gStartX - rect.left) < width * 0.5;
+            const isLeft = forceLand
+              ? (gStartY - rect.top) < Math.max(1, rect.height) * 0.5
+              : (forcePort ? (rect.bottom - gStartY) < Math.max(1, rect.height) * 0.5 : (gStartX - rect.left) < width * 0.5);
             gMode = isLeft ? 'brightness' : 'volume';
             gStartVal = isLeft ? this.brightness : (v.muted ? 0 : clamp(v.volume, 0, 1, 1));
           }
@@ -5966,19 +7162,21 @@
 
         if (gMode === 'scrub') {
           const dur = Number.isFinite(Number(v.duration)) && Number(v.duration) > 0 ? Number(v.duration) : Infinity;
-          const deltaS = (dx / width) * Math.min(120, Math.max(45, (dur === Infinity ? 120 : dur * 0.35)));
+          const deltaS = (dx / width) * Math.min(120, Math.max(45, (dur === Infinity ? 120 : dur * (isLandscape ? 0.42 : 0.35))));
           const next = clamp(gStartVal + deltaS, 0, dur, 0);
           try { v.currentTime = next; } catch (_) { /* ignore */ }
           this.showToast(formatClockTime(next));
           this.renderProgress();
         } else if (gMode === 'volume') {
-          const nextVol = clamp(gStartVal + (-dy / (height * 0.55)), 0, 1, 1);
+          const vertSpan = Math.max(160, height * (isLandscape ? 0.65 : 0.48));
+          const nextVol = clamp(gStartVal + (-dy / vertSpan), 0, 1, 1);
           v.muted = nextVol <= 0.01;
           v.volume = nextVol;
           this.showToast(`Vol ${Math.round(nextVol * 100)}%`, nextVol * 100);
           this.renderUi();
         } else if (gMode === 'brightness') {
-          const nextBr = clamp(gStartVal + (-dy / (height * 0.55)) * 1.1, 0.2, 1.5, 1.0);
+          const vertSpan = Math.max(160, height * (isLandscape ? 0.65 : 0.48));
+          const nextBr = clamp(gStartVal + (-dy / vertSpan) * 1.1, 0.2, 1.5, 1.0);
           this.brightness = nextBr;
           const prev = String(v.style.filter || '').replace(/brightness\([^)]*\)/gi, '').trim();
           v.style.filter = Math.abs(nextBr - 1.0) < 0.01 ? prev : (prev ? prev + ' ' : '') + `brightness(${nextBr.toFixed(2)})`;
@@ -6003,27 +7201,48 @@
         }
         if (finished !== 'pending') return;
 
-        // Mouse click toggles play/pause (double-click toggles fullscreen)
+        // Mouse click toggles play/pause (double-click toggles fullscreen/exit)
         if (e.pointerType === 'mouse') {
           if (this.ccOpen) {
             this.ccOpen = false;
             this.renderUi();
-          } else {
-            this.togglePlay();
+            return;
           }
+          const now = Date.now();
+          if (lastTapSide === 'mouse' && (now - lastTapAt) < 280) {
+            if (tapTimer) { clearTimeout(tapTimer); tapTimer = null; }
+            lastTapAt = 0;
+            lastTapSide = '';
+            this.toggleFullscreen();
+            return;
+          }
+          lastTapAt = now;
+          lastTapSide = 'mouse';
+          if (tapTimer) clearTimeout(tapTimer);
+          tapTimer = setTimeout(() => {
+            tapTimer = null;
+            if (this.active) this.togglePlay();
+          }, 220);
           return;
         }
 
         // Touch tap: single tap toggles HUD, double-tap left/right seeks ±10s
         const rect = u.gestures.getBoundingClientRect();
-        const ratio = (e.clientX - rect.left) / Math.max(1, rect.width || 360);
+        const forceLand = Boolean(u.shell && u.shell.classList.contains('force-landscape'));
+        const forcePort = Boolean(u.shell && u.shell.classList.contains('force-portrait'));
+        const ratio = forceLand
+          ? (e.clientY - rect.top) / Math.max(1, rect.height || 360)
+          : (forcePort
+            ? (rect.bottom - e.clientY) / Math.max(1, rect.height || 360)
+            : (e.clientX - rect.left) / Math.max(1, rect.width || 360));
         const side = ratio < 0.35 ? 'left' : (ratio > 0.65 ? 'right' : 'center');
         const now = Date.now();
 
         if (side !== 'center' && lastTapSide === side && (now - lastTapAt) < 300) {
           if (tapTimer) { clearTimeout(tapTimer); tapTimer = null; }
           lastTapAt = now;
-          this.seekBy(side === 'left' ? -10 : 10);
+          const step = getSeekStepS(this.settings);
+          this.seekBy(side === 'left' ? -step : step);
           return;
         }
         lastTapAt = now;
@@ -6060,49 +7279,107 @@
         });
       }
 
-      // Desktop keyboard shortcuts while Unified Player is active
-      addListen(doc, 'keydown', (e) => {
+      // Keep forced portrait/landscape layout + adaptive sub size in sync on rotate/resize.
+      const onViewportOrient = () => {
         if (!this.active) return;
-        const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
-        if (tag === 'input' || tag === 'textarea') return;
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          this.exit();
-        } else if (e.key === ' ' || e.key.toLowerCase() === 'k') {
-          e.preventDefault();
+        this.applyOrientationLayout(this.screenOrientation || 'landscape');
+        this.renderUi();
+      };
+      addListen(window, 'resize', onViewportOrient);
+      if (typeof ResizeObserver === 'function' && u.shell) {
+        let lastPortrait = this.isPortraitUi();
+        const ro = new ResizeObserver(() => {
+          if (!this.active || !this.ui) return;
+          const nowPortrait = this.isPortraitUi();
+          if (nowPortrait === lastPortrait) return;
+          lastPortrait = nowPortrait;
+          this.applyOrientationLayout(this.screenOrientation || 'landscape');
+          this.renderUi();
+        });
+        try { ro.observe(u.shell); } catch (_) { /* ignore */ }
+        this.cleanupList.push(() => { try { ro.disconnect(); } catch (_) { /* ignore */ } });
+      }
+      addListen(window, 'orientationchange', onViewportOrient);
+      if (window.screen && window.screen.orientation && typeof window.screen.orientation.addEventListener === 'function') {
+        addListen(window.screen.orientation, 'change', onViewportOrient);
+      }
+
+      // Desktop keyboard shortcuts while Unified Player is active (window capture on
+      // keydown + keypress + keyup so YouTube's movie_player & focused buttons never
+      // re-pause Spacebar or double-execute shortcuts behind our player).
+      const claimedKeys = new Map();
+      const keyToken = (e) => String((e && (e.code || e.key)) || '').toLowerCase();
+      const claimKey = (e, suppressFollowup = true) => {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        if (suppressFollowup) {
+          claimedKeys.set(keyToken(e), Date.now() + 1200);
+          if (e.key) claimedKeys.set(String(e.key).toLowerCase(), Date.now() + 1200);
+        }
+      };
+      this._handleActiveKeyDown = (e) => {
+        if (!this.active) return;
+        if (this.shadow && isEditableNode(this.shadow.activeElement)) {
+          // Let typing work inside our own search/season inputs, while blocking site shortcuts behind us.
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
+          if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+          return;
+        }
+        if (isEditableEventTarget(e)) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const k = String(e.key || '');
+        const kl = k.toLowerCase();
+        const isSpace = k === ' ' || e.code === 'Space';
+        const isToggleKey = isSpace || k === 'Escape' || kl === 'k' || kl === 'm' || kl === 'q' || kl === 'c' || kl === 'i' || kl === 'r' || kl === 'b';
+        if (e.repeat && isToggleKey) {
+          claimKey(e, true);
+          return;
+        }
+
+        if (k === 'Escape') {
+          claimKey(e);
+          if (this.ccOpen) {
+            this.ccOpen = false;
+            this.renderUi();
+            this.scheduleHudHide();
+          } else {
+            this.exit();
+          }
+        } else if (isSpace || kl === 'k') {
+          claimKey(e);
           this.togglePlay();
-        } else if (e.key === 'ArrowLeft') {
-          e.preventDefault();
-          this.seekBy(-5);
-        } else if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          this.seekBy(5);
-        } else if (e.key.toLowerCase() === 'j') {
-          e.preventDefault();
-          this.seekBy(-10);
-        } else if (e.key.toLowerCase() === 'l') {
-          e.preventDefault();
-          this.seekBy(10);
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
+        } else if (k === 'ArrowLeft') {
+          claimKey(e);
+          this.seekBy(-getSeekStepS(this.settings));
+        } else if (k === 'ArrowRight') {
+          claimKey(e);
+          this.seekBy(getSeekStepS(this.settings));
+        } else if (kl === 'j') {
+          claimKey(e);
+          this.seekBy(-getSeekStepS(this.settings));
+        } else if (kl === 'l') {
+          claimKey(e);
+          this.seekBy(getSeekStepS(this.settings));
+        } else if (kl === 'r') {
+          claimKey(e);
+          this.toggleScreenOrientation();
+        } else if (k === 'ArrowUp') {
+          claimKey(e);
           v.muted = false;
           v.volume = clamp((Number(v.volume) || 0) + 0.05, 0, 1, 1);
           this.showToast(`Vol ${Math.round(v.volume * 100)}%`, v.volume * 100);
           this.renderUi();
-        } else if (e.key === 'ArrowDown') {
-          e.preventDefault();
+        } else if (k === 'ArrowDown') {
+          claimKey(e);
           v.volume = clamp((Number(v.volume) || 0) - 0.05, 0, 1, 0);
           this.showToast(`Vol ${Math.round(v.volume * 100)}%`, v.volume * 100);
           this.renderUi();
-        } else if (e.key.toLowerCase() === 'm') {
-          e.preventDefault();
+        } else if (kl === 'm') {
+          claimKey(e);
           this.toggleMute();
-        } else if (e.key.toLowerCase() === 'f') {
-          e.preventDefault();
-          this.toggleFullscreen();
-        } else if (e.key.toLowerCase() === 'q') {
-          e.preventDefault();
+        } else if (kl === 'q') {
+          claimKey(e);
           if (this.ccOpen && this.panelTab === 'quality') {
             this.ccOpen = false;
           } else {
@@ -6111,8 +7388,8 @@
           }
           this.showHud(true);
           this.renderUi();
-        } else if (e.key.toLowerCase() === 'c') {
-          e.preventDefault();
+        } else if (kl === 'c') {
+          claimKey(e);
           if (this.ccOpen && this.panelTab === 'subs') {
             this.ccOpen = false;
           } else {
@@ -6121,26 +7398,87 @@
           }
           this.showHud(true);
           this.renderUi();
-        } else if (e.shiftKey && e.key.toLowerCase() === 'n' && isYouTubeHost()) {
-          e.preventDefault();
+        } else if (kl === 'i') {
+          claimKey(e);
+          if (this.ccOpen && this.panelTab === 'stats') {
+            this.ccOpen = false;
+          } else {
+            this.panelTab = 'stats';
+            this.ccOpen = true;
+            this.syncStatsUi();
+          }
+          this.showHud(true);
+          this.renderUi();
+        } else if (kl === 'b') {
+          claimKey(e);
+          this.updateSubSettings({ delayMs: 0 });
+          this.showToast('Offset 0.0s');
+        } else if (k === '<' || (e.shiftKey && k === ',')) {
+          claimKey(e);
+          this.stepSpeed(-1);
+        } else if (k === '>' || (e.shiftKey && k === '.')) {
+          claimKey(e);
+          this.stepSpeed(1);
+        } else if (!e.shiftKey && (k === ',' || k === '.') && v.paused) {
+          claimKey(e);
+          const step = k === ',' ? -0.04 : 0.04;
+          const maxDur = Number.isFinite(Number(v.duration)) && Number(v.duration) > 0 ? Number(v.duration) : Infinity;
+          try { v.currentTime = clamp((Number(v.currentTime) || 0) + step, 0, maxDur, 0); } catch (_) { /* ignore */ }
+          this.showToast(k === ',' ? '-1 frame' : '+1 frame');
+          this.renderProgress();
+          if (overlayState.active) renderOverlayTick();
+        } else if (!e.shiftKey && /^[0-9]$/.test(k)) {
+          const dur = Number(v.duration);
+          if (Number.isFinite(dur) && dur > 0) {
+            claimKey(e);
+            const pct = Number(k) * 10;
+            const targetT = (pct / 100) * dur;
+            try { v.currentTime = targetT; } catch (_) { /* ignore */ }
+            this.showToast(`${pct}% · ${formatClockTime(targetT)}`);
+            this.renderProgress();
+            if (overlayState.active) renderOverlayTick();
+          }
+        } else if (e.shiftKey && kl === 'n' && isYouTubeHost()) {
+          claimKey(e);
           const yt = getYouTubePlayer(doc);
           if (yt && typeof yt.nextVideo === 'function') {
             try { yt.nextVideo(); this.showToast('Next Video'); } catch (_) { /* ignore */ }
           }
-        } else if (e.shiftKey && e.key.toLowerCase() === 'p' && isYouTubeHost()) {
-          e.preventDefault();
+        } else if (e.shiftKey && kl === 'p' && isYouTubeHost()) {
+          claimKey(e);
           const yt = getYouTubePlayer(doc);
           if (yt && typeof yt.previousVideo === 'function') {
             try { yt.previousVideo(); this.showToast('Prev Video'); } catch (_) { /* ignore */ }
           }
-        } else if (e.key === '[') {
-          e.preventDefault();
+        } else if (k === '[') {
+          claimKey(e);
           this.updateSubSettings({ delayMs: Math.round(clamp(overlayState.settings.delayMs - 250, MIN_DELAY_MS, MAX_DELAY_MS, 0)) });
-        } else if (e.key === ']') {
-          e.preventDefault();
+        } else if (k === ']') {
+          claimKey(e);
           this.updateSubSettings({ delayMs: Math.round(clamp(overlayState.settings.delayMs + 250, MIN_DELAY_MS, MAX_DELAY_MS, 0)) });
         }
-      }, true);
+      };
+
+      this._handleActiveKeyFollowup = (e) => {
+        if (!this.active) return;
+        const tok = keyToken(e);
+        const kl = String(e.key || '').toLowerCase();
+        const now = Date.now();
+        const exp = Math.max(claimedKeys.get(tok) || 0, claimedKeys.get(kl) || 0);
+        if (exp > now) {
+          if (typeof e.preventDefault === 'function') e.preventDefault();
+          if (typeof e.stopPropagation === 'function') e.stopPropagation();
+          if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+          if (e.type === 'keyup') {
+            claimedKeys.delete(tok);
+            claimedKeys.delete(kl);
+          }
+        }
+      };
+      this.cleanupList.push(() => {
+        this._handleActiveKeyDown = null;
+        this._handleActiveKeyFollowup = null;
+      });
     },
 
     startTickLoop() {
@@ -6628,6 +7966,7 @@
       }
       this.takeoverActive = true;
       this.takeoverRemoteFrameId = target.frameId;
+      removeFsBar();
       this.renderUi();
       return { ok: true, target: 'remote', frameId: target.frameId };
     },
@@ -6960,7 +8299,7 @@
       this.renderUi();
       try {
         const detail = await inspectSubtitleCatResult(result, pref);
-        if (detail.picked) {
+        if (shouldAutoSelectBestSub(this.settings) && detail.picked) {
           this.sheetSearchStatus = `Downloading ${detail.picked.label}...`;
           this.renderUi();
           const downloaded = await downloadSubtitleCatTrack(detail.picked);
@@ -6975,7 +8314,9 @@
           detailUrl: detail.detailUrl,
           readyTracks: detail.readyTracks || [],
         };
-        this.sheetSearchStatus = `${subtitleCatLangLabel(pref)} is not pre-generated yet. Pick an available track or open Subtitle Cat:`;
+        this.sheetSearchStatus = detail.picked && !shouldAutoSelectBestSub(this.settings)
+          ? `Pick a track (${(detail.readyTracks || []).length} found):`
+          : `${subtitleCatLangLabel(pref)} is not pre-generated yet. Pick an available track or open Subtitle Cat:`;
       } catch (err) {
         this.sheetSearchStatus = err && err.message ? err.message : 'Could not fetch subtitle details.';
       } finally {
@@ -7002,7 +8343,7 @@
           title: `${item.title}${epTag}`,
           readyTracks: res.readyTracks,
         };
-        if (res.picked) {
+        if (shouldAutoSelectBestSub(this.settings) && res.picked) {
           const downloaded = await downloadSubtitleCatTrack(res.picked);
           this.loadSubtitleText(downloaded.fileName, downloaded.text, false, true);
           this.sheetSearchStatus = `Loaded ${res.picked.label} (${res.readyTracks.length} tracks — tap another if out of sync)`;
@@ -8573,12 +9914,166 @@
   };
 
   // =========================================================================
+  // Priority Global `F` Shortcut (v2.5.0)
+  // Registered immediately at @run-at document-start on window capture so it
+  // runs BEFORE YouTube, JWPlayer, Video.js, Plyr, and any site key handler.
+  // =========================================================================
+  function isEditableNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    const tag = node.tagName ? String(node.tagName).toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
+    if (node.isContentEditable === true) return true;
+    if (typeof node.getAttribute === 'function') {
+      const ce = node.getAttribute('contenteditable');
+      if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+      const role = String(node.getAttribute('role') || '').toLowerCase();
+      if (role === 'textbox' || role === 'searchbox' || role === 'combobox') return true;
+    }
+    return false;
+  }
+
+  function isEditableEventTarget(e) {
+    if (!e) return false;
+    if (isEditableNode(e.target)) return true;
+    if (typeof e.composedPath === 'function') {
+      try {
+        const path = e.composedPath();
+        if (Array.isArray(path)) {
+          for (let i = 0; i < path.length; i += 1) {
+            if (isEditableNode(path[i])) return true;
+          }
+        }
+      } catch (_) { /* ignore */ }
+    }
+    try {
+      if (unifiedPlayer.shadow && isEditableNode(unifiedPlayer.shadow.activeElement)) return true;
+      if (IS_TOP && topController.ui && topController.ui.shadow && isEditableNode(topController.ui.shadow.activeElement)) return true;
+      let active = document.activeElement;
+      let guard = 0;
+      while (active && guard < 6) {
+        if (isEditableNode(active)) return true;
+        active = active.shadowRoot && active.shadowRoot.activeElement ? active.shadowRoot.activeElement : null;
+        guard += 1;
+      }
+    } catch (_) { /* ignore */ }
+    return false;
+  }
+
+  function isFShortcutKey(e) {
+    if (!e) return false;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+    const key = String(e.key || '').toLowerCase();
+    return key === 'f' || e.code === 'KeyF';
+  }
+
+  function stopKeyEvent(e) {
+    if (!e) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    if (typeof e.stopPropagation === 'function') e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+  }
+
+  function registerPriorityShortcutInterceptor() {
+    let claimedF = false;
+    let claimedFUntil = 0;
+
+    const onKeyDown = (e) => {
+      if (!isFShortcutKey(e)) {
+        if (unifiedPlayer.active && typeof unifiedPlayer._handleActiveKeyDown === 'function') {
+          unifiedPlayer._handleActiveKeyDown(e);
+        }
+        return;
+      }
+      // Typing inside Sub Stream's own Shadow DOM inputs (e.g. Subtitle Search): let the
+      // character type normally, while preventing YouTube/site listeners from firing on F.
+      if (
+        (unifiedPlayer.shadow && isEditableNode(unifiedPlayer.shadow.activeElement)) ||
+        (IS_TOP && topController.ui && topController.ui.shadow && isEditableNode(topController.ui.shadow.activeElement))
+      ) {
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+        return;
+      }
+      if (isEditableEventTarget(e)) return;
+
+      const isActiveNow = Boolean(unifiedPlayer.active || (IS_TOP && topController.takeoverActive));
+
+      // Swallow key-repeat while F is held after we already claimed it.
+      if (e.repeat) {
+        if (claimedF && Date.now() < claimedFUntil) stopKeyEvent(e);
+        return;
+      }
+
+      if (isActiveNow) {
+        claimedF = true;
+        claimedFUntil = Date.now() + 1200;
+        stopKeyEvent(e);
+        if (IS_TOP) topController.exitUnifiedPlayer();
+        else unifiedPlayer.exit();
+        return;
+      }
+
+      // Do not hijack F on non-video utility apps (Messenger, Gmail, etc.) or YouTube Shorts.
+      if (isNonVideoAppHost() || isYouTubeShortsPage()) return;
+
+      if (IS_TOP) {
+        const target = topController.getBestVideoTarget();
+        if (!target) return;
+        claimedF = true;
+        claimedFUntil = Date.now() + 1200;
+        stopKeyEvent(e);
+        topController.launchUnifiedPlayer();
+        return;
+      }
+
+      const info = pickPrimaryVideoInfo();
+      if (!info || !info.video) return;
+      claimedF = true;
+      claimedFUntil = Date.now() + 1200;
+      stopKeyEvent(e);
+      unifiedPlayer.enter(info.video, {
+        requestFs: true,
+        settings: overlayState.settings,
+      });
+    };
+
+    const onFollowupKey = (e) => {
+      if (unifiedPlayer.active && typeof unifiedPlayer._handleActiveKeyFollowup === 'function') {
+        unifiedPlayer._handleActiveKeyFollowup(e);
+      }
+      if (!claimedF) return;
+      if (Date.now() > claimedFUntil) {
+        claimedF = false;
+        return;
+      }
+      if (!isFShortcutKey(e)) return;
+      stopKeyEvent(e);
+      if (e.type === 'keyup') claimedF = false;
+    };
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('keypress', onFollowupKey, true);
+      window.addEventListener('keyup', onFollowupKey, true);
+    }
+  }
+
+  // =========================================================================
   // Boot
   // =========================================================================
-  if (IS_TOP) {
-    topController.init();
+  registerPriorityShortcutInterceptor();
+
+  const bootRuntime = () => {
+    if (IS_TOP) {
+      topController.init();
+    } else {
+      initChildFrameWorker();
+    }
+  };
+  if (document.readyState === 'loading' && typeof document.addEventListener === 'function') {
+    document.addEventListener('DOMContentLoaded', bootRuntime, { once: true });
   } else {
-    initChildFrameWorker();
+    bootRuntime();
   }
 
   if (typeof globalThis !== 'undefined' && typeof globalThis.__SUB_STREAM_USERSCRIPT_TEST_HOOK__ === 'function') {
@@ -8615,6 +10110,7 @@
       fetchYouTubeCaptionTrack,
       readYouTubeDomCaptionText,
       detectQualityController,
+      collectVideoStats,
       loadResumeTime,
       saveResumeTime,
       clearResumeTime,
