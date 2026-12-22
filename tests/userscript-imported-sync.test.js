@@ -354,6 +354,9 @@ function loadFrameSandbox({ isTop = true, simulateProxyMismatch = false, videos 
     TextDecoder,
     Uint8Array,
     URL,
+    URLSearchParams,
+    btoa: typeof btoa === 'function' ? btoa : (s) => Buffer.from(String(s), 'binary').toString('base64'),
+    atob: typeof atob === 'function' ? atob : (s) => Buffer.from(String(s), 'base64').toString('binary'),
     console,
     Math,
     Date,
@@ -1470,14 +1473,15 @@ Second cue`;
     assert.strictEqual(dock.children[0].children[1], u.backBtn);
     assert.strictEqual(dock.children[0].children[2], u.fwdBtn);
 
-    // Right cluster ends with Stats -> Settings -> Fullscreen
+    // Right cluster ends with Stats -> History -> Settings -> Fullscreen
     const rightItems = dock.children[1].children;
     assert.strictEqual(rightItems[0], u.ccBtn);
     assert.strictEqual(rightItems[1], u.speedBtn);
     assert.strictEqual(rightItems[2], u.resBtn);
     assert.strictEqual(rightItems[3], u.statsBtn);
-    assert.strictEqual(rightItems[4], u.settingsBtn);
-    assert.strictEqual(rightItems[5], u.fsBtn);
+    assert.strictEqual(rightItems[4], u.historyBtn);
+    assert.strictEqual(rightItems[5], u.settingsBtn);
+    assert.strictEqual(rightItems[6], u.fsBtn);
 
     // Compact subtitle clearance in landscape (94px instead of old 150px)
     ctx.api.unifiedPlayer.hudVisible = true;
@@ -1735,6 +1739,362 @@ Second cue`;
     site.win._dispatchWindowEvent('keydown', { key: 'i', code: 'KeyI', target: site.doc.body });
     assert.strictEqual(up.ccOpen, true, 'Pressing I while closed should open the Statistics popover');
     assert.strictEqual(up.panelTab, 'stats', 'Pressing I should open Statistics tab');
+    up.exit({ skipExitFullscreen: true });
+  });
+
+  await test('v2.8.0 mobile rotated seekbar & stage scrub, pinch/UI zoom, non-YouTube History, and GitHub Gist sync', async () => {
+    // 1. Mobile Portrait Viewport in CSS force-landscape: rotated seekbar maps Y axis cleanly & pinch zoom works
+    const v = createMockVideo({ width: 390, height: 844, paused: false, currentTime: 100, duration: 1000 });
+    const mob = loadFrameSandbox({
+      isTop: true,
+      videos: [v],
+      origin: 'https://roshy.tv',
+      pathname: '/watch/dldss-596',
+    });
+    mob.win.innerWidth = 390;
+    mob.win.innerHeight = 844;
+    const up = mob.api.unifiedPlayer;
+    up.enter(v, { requestFs: false, titleHint: 'DLDSS-596 - Stream' });
+
+    // Confirm default force-landscape activates on portrait phone viewport
+    assert.strictEqual(up.ui.shell.classList.contains('force-landscape'), true, 'Portrait mobile should enter force-landscape CSS');
+    // Mock rotated bounding rect of seekWrap (90deg clockwise => bar runs vertically along height 600px, width is ~28px)
+    up.ui.seekWrap.getBoundingClientRect = () => ({ left: 20, top: 100, right: 48, bottom: 700, width: 28, height: 600 });
+    up.ui.gestures.getBoundingClientRect = () => ({ left: 0, top: 0, right: 390, bottom: 844, width: 390, height: 844 });
+
+    // Drag along rotated Y midpoint (clientY = 400 -> 50% of 100..700 => 500s) even while clientX stays fixed at 30
+    up.ui.seekWrap.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 30, clientY: 400, stopPropagation() {} });
+    assert.strictEqual(Math.round(v.currentTime), 500, 'Force-landscape seekbar must map clientY along rotated bar height to 50%');
+    up.ui.seekWrap.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 30, clientY: 550, stopPropagation() {} });
+    assert.strictEqual(Math.round(v.currentTime), 750, 'Force-landscape drag to 75% height must seek to 750s');
+    up.ui.seekWrap.dispatchEvent({ type: 'pointerup', pointerId: 1, stopPropagation() {} });
+
+    // Switching orientation to Auto clears force-landscape & force-portrait so phone upright orientation works natively
+    up.lockScreenOrientation('auto', { silent: true });
+    assert.strictEqual(up.ui.shell.classList.contains('force-landscape'), false, 'Auto orientation clears force-landscape');
+    assert.strictEqual(up.ui.shell.classList.contains('force-portrait'), false, 'Auto orientation clears force-portrait');
+
+    // Smoothed stage horizontal scrub commits cleanly on pointerup (and aborts safely on pointercancel)
+    v.currentTime = 200;
+    up.ui.gestures.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', pointerId: 5, clientX: 100, clientY: 300 });
+    up.ui.gestures.dispatchEvent({ type: 'pointermove', pointerType: 'touch', pointerId: 5, clientX: 250, clientY: 302 });
+    up.ui.gestures.dispatchEvent({ type: 'pointerup', pointerType: 'touch', pointerId: 5, clientX: 250, clientY: 302 });
+    assert.ok(v.currentTime > 210 && v.currentTime < 260, 'Horizontal swipe scrub should advance playback time smoothly on release');
+    const committedT = v.currentTime;
+    up.ui.gestures.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', pointerId: 6, clientX: 100, clientY: 300 });
+    up.ui.gestures.dispatchEvent({ type: 'pointermove', pointerType: 'touch', pointerId: 6, clientX: 350, clientY: 300 });
+    up.ui.gestures.dispatchEvent({ type: 'pointercancel', pointerType: 'touch', pointerId: 6, clientX: 350, clientY: 300 });
+    assert.strictEqual(v.currentTime, committedT, 'Cancelled swipe must not jump video position');
+
+    // 2. Multi-touch pinch zoom (0.75x - 3.00x) + pan + UI Zoom chip + keyboard shortcuts (=, -, Z)
+    up.ui.gestures.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', pointerId: 11, clientX: 145, clientY: 422 });
+    up.ui.gestures.dispatchEvent({ type: 'pointerdown', pointerType: 'touch', pointerId: 12, clientX: 245, clientY: 422 });
+    up.ui.gestures.dispatchEvent({ type: 'pointermove', pointerType: 'touch', pointerId: 12, clientX: 345, clientY: 422 });
+    assert.strictEqual(up.videoZoom, 2, 'Doubling pinch finger distance from 100px to 200px must scale zoom to 2.00x');
+    assert.strictEqual(up.ui.zoomChipBtn.hidden, false, 'Top-bar Zoom reset chip must appear when zoomed');
+    up.ui.gestures.dispatchEvent({ type: 'pointerup', pointerType: 'touch', pointerId: 11 });
+    up.ui.gestures.dispatchEvent({ type: 'pointerup', pointerType: 'touch', pointerId: 12 });
+
+    // Tapping Zoom Reset chip returns to 1.00x and hides chip
+    up.ui.zoomChipBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(up.videoZoom, 1, 'Clicking Zoom reset chip must reset zoom to 1.00x');
+    assert.strictEqual(up.ui.zoomChipBtn.hidden, true, 'Zoom reset chip must hide at 1.00x');
+
+    // Keyboard = / - / Z zoom shortcuts
+    mob.win._dispatchWindowEvent('keydown', { key: '=', code: 'Equal', target: mob.doc.body });
+    assert.ok(Math.abs(up.videoZoom - 1.15) < 0.01, 'Pressing = should zoom in to 1.15x');
+    mob.win._dispatchWindowEvent('keydown', { key: 'z', code: 'KeyZ', target: mob.doc.body });
+    assert.strictEqual(up.videoZoom, 1, 'Pressing Z while zoomed should reset to 1.00x');
+    mob.win._dispatchWindowEvent('keydown', { key: '-', code: 'Minus', target: mob.doc.body });
+    assert.ok(Math.abs(up.videoZoom - 0.85) < 0.01, 'Pressing - should zoom out to 0.85x');
+
+    up.exit({ skipExitFullscreen: true });
+    assert.strictEqual(up.videoZoom, 1, 'Exiting Unified Player must reset zoom state to 1.00x');
+
+    // 3. Non-YouTube Watch History records watched videos, renders History drawer, ignores YouTube
+    mob.api.recordWatchHistory({
+      url: 'https://roshy.tv/watch/ep-7?utm_source=fb&ep=7',
+      title: 'DLDSS-596 Watch Online Full HD',
+      currentTime: 640,
+      duration: 1800,
+      subtitleName: 'dldss-596.en.srt',
+    });
+    const ytMock = loadFrameSandbox({ isTop: true, origin: 'https://www.youtube.com', pathname: '/watch' });
+    const ytSaved = ytMock.api.recordWatchHistory({
+      url: 'https://www.youtube.com/watch?v=abc123',
+      title: 'YouTube Video Should Be Ignored',
+      currentTime: 120,
+      duration: 600,
+    });
+    assert.strictEqual(ytSaved, null, 'YouTube videos must be strictly ignored in Watch History');
+
+    const hist = mob.api.getSortedHistoryList();
+    assert.strictEqual(hist.length, 2, 'Watch History should contain exited video + recorded episode (stripping tracking params)');
+    assert.ok(hist.some((h) => h.url === 'https://roshy.tv/watch/ep-7?ep=7'), 'Tracking params stripped while keeping ep=7');
+
+    // Drawer History Tab + single-row delete updates in place & records tombstone
+    const tc = mob.api.topController;
+    tc.setDrawerOpen(true);
+    tc.ui.navHistoryBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(tc.drawerTab, 'history', 'Clicking History tab switches drawer to History');
+    assert.strictEqual(tc.ui.historyView.hidden, false, 'History view must become visible');
+    assert.strictEqual(tc.ui.histList.children.length, 2, 'History list renders 2 entries');
+    tc.ui.histList.children[0].children[0].children[1].dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(mob.api.getSortedHistoryList().length, 1, 'Deleting one row leaves 1 entry + tombstone');
+
+    // 4. Cross-Device GitHub Gist Sync & Conflict-Free Merge (tombstones & timestamps)
+    let patchedGistBody = null;
+    const remoteGistStore = {
+      v: 1,
+      updatedAt: Date.now(),
+      items: {
+        'https://anime.example/ep-1': {
+          url: 'https://anime.example/ep-1',
+          title: 'Frieren Ep 1 (from PC)',
+          host: 'anime.example',
+          currentTime: 910,
+          duration: 1420,
+          updatedAt: Date.now() - 500,
+        },
+      },
+      deleted: {},
+    };
+    const syncCtx = loadFrameSandbox({
+      isTop: true,
+      origin: 'https://roshy.tv',
+      pathname: '/watch/1',
+      gmXhrHandler: (opts) => {
+        if (opts.method === 'GET' && opts.url.includes('/gists/gist123')) {
+          opts.onload({
+            status: 200,
+            responseText: JSON.stringify({
+              id: 'gist123',
+              files: { 'substream-sync.json': { content: JSON.stringify(remoteGistStore) } },
+            }),
+          });
+          return;
+        }
+        if (opts.method === 'PATCH' && opts.url.includes('/gists/gist123')) {
+          patchedGistBody = JSON.parse(opts.data);
+          opts.onload({ status: 200, responseText: JSON.stringify({ id: 'gist123' }) });
+          return;
+        }
+        opts.onload({ status: 404, responseText: '{}' });
+      },
+    });
+    syncCtx.api.recordWatchHistory({
+      url: 'https://movies.example/watch/9',
+      title: 'Phone Movie',
+      currentTime: 300,
+      duration: 5400,
+    });
+    const code = syncCtx.api.encodePairingCode({ provider: 'gist', gistId: 'gist123', token: 'ghp_test_token' });
+    const decoded = syncCtx.api.decodePairingCode(code);
+    assert.strictEqual(decoded.gistId, 'gist123', 'Pairing code round-trip must preserve gistId');
+    assert.strictEqual(decoded.token, 'ghp_test_token', 'Pairing code round-trip must preserve token');
+    syncCtx.api.saveSyncConfig(decoded);
+
+    const syncRes = await syncCtx.api.runCloudSyncNow({ reason: 'test' });
+    assert.strictEqual(syncRes.ok, true, 'Cloud Gist sync round-trip must succeed');
+    assert.strictEqual(syncCtx.api.getSortedHistoryList().length, 2, 'Sync must merge PC Gist entry + Phone local entry');
+    assert.ok(patchedGistBody && patchedGistBody.files['substream-sync.json'], 'Sync must PATCH merged JSON back to Gist');
+
+    // 5. Fullscreen History panel + dock shortcuts (C=Subs, D=Speed, Q=Quality, I=Stats, H=History, S=Settings)
+    const fsVid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 60, duration: 1200 });
+    const fsCtx = loadFrameSandbox({
+      isTop: true,
+      videos: [fsVid],
+      origin: 'https://roshy.tv',
+      pathname: '/watch/1',
+      gmStore: syncCtx.gmStore,
+    });
+    const fsUp = fsCtx.api.unifiedPlayer;
+    fsUp.enter(fsVid, { requestFs: false, titleHint: 'Shortcut Test' });
+
+    fsCtx.win._dispatchWindowEvent('keydown', { key: 'd', code: 'KeyD', target: fsCtx.doc.body });
+    assert.strictEqual(fsUp.ccOpen, true);
+    assert.strictEqual(fsUp.panelTab, 'speed', 'D key must open Playback Speed popover');
+
+    fsCtx.win._dispatchWindowEvent('keydown', { key: 'c', code: 'KeyC', target: fsCtx.doc.body });
+    assert.strictEqual(fsUp.panelTab, 'subs', 'C key must switch to Subtitles popover');
+
+    fsCtx.win._dispatchWindowEvent('keydown', { key: 's', code: 'KeyS', target: fsCtx.doc.body });
+    assert.strictEqual(fsUp.panelTab, 'settings', 'S key must open Settings popover');
+
+    fsCtx.win._dispatchWindowEvent('keydown', { key: 'h', code: 'KeyH', target: fsCtx.doc.body });
+    assert.strictEqual(fsUp.panelTab, 'history', 'H key must open Fullscreen Watch History popover');
+    assert.strictEqual(fsUp.ui.panelTitle.textContent, 'Watch History');
+    assert.strictEqual(fsUp.ui.fsHistList.children.length, 3, 'Fullscreen History must display current + synced watched items');
+
+    // Press H again closes History popover
+    fsCtx.win._dispatchWindowEvent('keydown', { key: 'h', code: 'KeyH', target: fsCtx.doc.body });
+    assert.strictEqual(fsUp.ccOpen, false, 'Pressing H again should close Watch History popover');
+    fsUp.exit({ skipExitFullscreen: true });
+  });
+
+  await test('v2.8.1 History Resume seeks immediately on same page, queues pending auto-seek on navigation, and resolves topUrl inside player iframes', () => {
+    const sharedStore = {};
+    // 1. Same-page Resume inside Unified Player seeks directly without reloading
+    const vidSame = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 12, duration: 2400 });
+    const sameCtx = loadFrameSandbox({
+      isTop: true,
+      videos: [vidSame],
+      origin: 'https://roshy.tv',
+      pathname: '/watch/ep-5',
+      gmStore: sharedStore,
+    });
+    const upSame = sameCtx.api.unifiedPlayer;
+    upSame.enter(vidSame, { requestFs: false, titleHint: 'Episode 5' });
+    sameCtx.api.resumeHistoryItem({ url: 'https://roshy.tv/watch/ep-5', currentTime: 845 });
+    assert.strictEqual(vidSame.currentTime, 845, 'Clicking Resume on same open video must seek immediately to 845s');
+    upSame.exit({ skipExitFullscreen: true });
+
+    // 2. Navigating to another History entry saves Pending Resume and auto-seeks when target <video> reaches readyState >= 1
+    sameCtx.api.resumeHistoryItem({ url: 'https://movies.example/watch/99', currentTime: 1240 });
+    assert.strictEqual(sameCtx.win.location.href, 'https://movies.example/watch/99', 'Resume must navigate to target URL');
+
+    // Simulate landing on https://movies.example/watch/99 with pre-play video at readyState 0 -> then loadedmetadata
+    const targetVid = createMockVideo({ width: 1280, height: 720, paused: true, currentTime: 0, duration: 3600 });
+    targetVid.readyState = 0;
+    const destCtx = loadFrameSandbox({
+      isTop: true,
+      videos: [targetVid],
+      origin: 'https://movies.example',
+      pathname: '/watch/99',
+      gmStore: sharedStore,
+    });
+    const pendingBeforeReady = destCtx.api.getPendingResumeForUrl('https://movies.example/watch/99');
+    assert.strictEqual(pendingBeforeReady.currentTime, 1240, 'Destination page must read pending resume timestamp from shared GM store');
+    assert.strictEqual(destCtx.api.applyPendingResumeToVideo(targetVid), false, 'Must wait until readyState >= 1 before seeking');
+
+    targetVid.readyState = 4;
+    const applied = destCtx.api.applyPendingResumeToVideo(targetVid);
+    assert.strictEqual(applied, true, 'Must auto-seek as soon as metadata is loaded');
+    assert.strictEqual(targetVid.currentTime, 1240, 'Target video currentTime must automatically jump to 1240s');
+
+    // 3. Cross-origin child iframe uses topUrl from frame:page-meta so History records streaming page URL (not embed CDN URL)
+    const embedVid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 500, duration: 1800 });
+    const topMsgs = [];
+    const topWinMock = {
+      postMessage(data) { topMsgs.push(data); },
+    };
+    const childCtx = loadFrameSandbox({
+      isTop: false,
+      videos: [embedVid],
+      origin: 'https://cdn-embed.example',
+      pathname: '/e/token999',
+      topWindow: topWinMock,
+      gmStore: sharedStore,
+    });
+    childCtx.win._receiveMessage({
+      [childCtx.api.PROTOCOL_KEY]: true,
+      type: 'frame:page-meta',
+      frameId: childCtx.api.FRAME_ID,
+      topUrl: 'https://anime.example/watch/ep-8?utm_source=test',
+      topTitle: 'Frieren Episode 8 Watch Online',
+      queryHint: 'Frieren Episode 8',
+    }, topWinMock);
+
+    assert.strictEqual(
+      childCtx.api.activeHistoryPageUrl(),
+      'https://anime.example/watch/ep-8',
+      'Child player iframe must resolve activeHistoryPageUrl() to normalized topUrl'
+    );
+    childCtx.api.saveResumeTime(500, 1800);
+    const savedList = childCtx.api.getSortedHistoryList();
+    assert.ok(
+      savedList.some((h) => h.url === 'https://anime.example/watch/ep-8' && h.currentTime === 500),
+      'History from child iframe must save under topUrl so Resume opens the actual page'
+    );
+    assert.ok(
+      !savedList.some((h) => h.url.includes('cdn-embed.example')),
+      'Raw embed iframe CDN URL must NOT pollute History when topUrl is known'
+    );
+
+    // Clicking Resume from inside child iframe relays history:navigate up to top window
+    childCtx.api.resumeHistoryItem({ url: 'https://movies.example/watch/123', currentTime: 400 });
+    const navMsg = topMsgs.find((m) => m && m.type === 'history:navigate');
+    assert.ok(navMsg && navMsg.url === 'https://movies.example/watch/123', 'Resume clicked inside iframe must navigate top window');
+  });
+
+  await test('v2.9.0 3-tier Video & Subtitle Downloader: YouTube, Direct MP4, HLS playlist parser, .srt export, and G shortcut', () => {
+    // 1. Direct MP4 video detection & sanitized filename
+    const mp4Vid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 10, duration: 600 });
+    mp4Vid.currentSrc = 'https://cdn.example.com/videos/movie.mp4?token=abc';
+    const directCtx = loadFrameSandbox({
+      isTop: true,
+      videos: [mp4Vid],
+      origin: 'https://watch.example.com',
+      pathname: '/film/1',
+      title: 'My Movie: HD/4K?',
+    });
+    const directInfo = directCtx.api.resolveDownloadInfo(directCtx.doc, mp4Vid);
+    assert.strictEqual(directInfo.kind, 'direct');
+    assert.strictEqual(directInfo.url, 'https://cdn.example.com/videos/movie.mp4?token=abc');
+    assert.strictEqual(directInfo.fileName, 'My Movie HD 4K.mp4');
+
+    // 2. Sniffed HLS .m3u8 fallback when <video> uses blob: MSE URL
+    const blobVid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 10, duration: 600 });
+    blobVid.currentSrc = 'blob:https://watch.example.com/12345';
+    directCtx.api.recordSniffedMediaUrl('https://stream.cdn.example/hls/master.m3u8?sig=xyz');
+    const hlsInfo = directCtx.api.resolveDownloadInfo(directCtx.doc, blobVid);
+    assert.strictEqual(hlsInfo.kind, 'hls');
+    assert.strictEqual(hlsInfo.url, 'https://stream.cdn.example/hls/master.m3u8?sig=xyz');
+    assert.ok(hlsInfo.ytDlpCmd.includes('master.m3u8'));
+
+    // 3. HLS master-to-media parsing & DRM detection
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360',
+      'low/index.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=4800000,RESOLUTION=1920x1080',
+      'high/index.m3u8',
+    ].join('\n');
+    const parsedMaster = directCtx.api.parseHlsPlaylist(master, 'https://stream.cdn.example/hls/master.m3u8');
+    assert.strictEqual(parsedMaster.isMaster, true);
+    assert.strictEqual(parsedMaster.encrypted, false);
+    assert.strictEqual(parsedMaster.bestVariant.url, 'https://stream.cdn.example/hls/high/index.m3u8');
+    assert.strictEqual(parsedMaster.bestVariant.resolution, '1920x1080');
+
+    const drmPlaylist = '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\nseg0.ts\n';
+    const parsedDrm = directCtx.api.parseHlsPlaylist(drmPlaylist, 'https://stream.cdn.example/hls/high/index.m3u8');
+    assert.strictEqual(parsedDrm.encrypted, true);
+    assert.strictEqual(parsedDrm.encryptMethod, 'AES-128');
+
+    // 4. Synced .srt export with timing offset
+    const srt = directCtx.api.exportCuesToSrt([
+      { startMs: 1000, endMs: 3500, text: 'Hello world' },
+      { startMs: 5000, endMs: 7000, text: 'Line two' },
+    ], 1500);
+    assert.ok(srt.includes('00:00:02,500 --> 00:00:05,000'), 'Delay offset +1.5s must bake into exported .srt');
+    assert.ok(srt.includes('00:00:06,500 --> 00:00:08,500'));
+
+    // 5. YouTube detection + evdfrance/Cobalt URL handoff + G shortcut toggle
+    const openedUrls = [];
+    const ytVid = createMockVideo({ width: 1280, height: 720, paused: false, currentTime: 5, duration: 300 });
+    const ytCtx = loadFrameSandbox({
+      isTop: true,
+      videos: [ytVid],
+      origin: 'https://www.youtube.com',
+      pathname: '/watch',
+      title: 'Test YT Video - YouTube',
+    });
+    ytCtx.win.location.search = '?v=dQw4w9WgXcQ';
+    ytCtx.win.open = (u) => { openedUrls.push(u); };
+    const ytInfo = ytCtx.api.resolveDownloadInfo(ytCtx.doc, ytVid);
+    assert.strictEqual(ytInfo.kind, 'youtube');
+    assert.strictEqual(ytInfo.videoId, 'dQw4w9WgXcQ');
+
+    const up = ytCtx.api.unifiedPlayer;
+    up.enter(ytVid, { requestFs: false, titleHint: 'Test YT Video' });
+    assert.ok(up.ui.dlBtn, 'Top bar should include Download button');
+    ytCtx.win._dispatchWindowEvent('keydown', { key: 'g', code: 'KeyG', target: ytCtx.doc.body });
+    assert.strictEqual(up.ccOpen, true);
+    assert.strictEqual(up.panelTab, 'download', 'Pressing G must open Download popover');
+    assert.strictEqual(up.ui.panelTitle.textContent, 'Download');
+    assert.strictEqual(up.ui.dlKindBadge.textContent, 'YouTube · HD/4K');
+    up.ui.dlPrimaryBtn.dispatchEvent({ type: 'click', stopPropagation() {} });
+    assert.strictEqual(openedUrls[0], 'https://evdfrance.fr/convert/?id=dQw4w9WgXcQ', 'YouTube primary button must open evdfrance.fr like EasyTube V5');
     up.exit({ skipExitFullscreen: true });
   });
 })();

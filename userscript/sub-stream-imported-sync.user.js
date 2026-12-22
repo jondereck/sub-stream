@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Sub Stream — Imported Subtitle Sync
 // @namespace    jondereck.sub-stream
-// @version      2.7.0
-// @description  Unified HTML5 video takeover player for YouTube & streaming sites: standard full-width fullscreen controls, Stremio-style stream Statistics card, Auto-Load English captions, priority F & Spacebar shortcuts, live resolution & speed menus, Hold-to-2x, auto-resume, volume boost, portrait/landscape & adaptive subs.
+// @version      2.9.0
+// @description  Unified HTML5 video takeover player for YouTube & streaming sites: 3-tier video/subtitle downloader (Direct MP4, HLS .m3u8, YouTube evdfrance/Cobalt, .srt export), fixed mobile scrubbing, pinch/UI zoom, non-YouTube Watch History + GitHub Gist sync, Statistics, priority F & Spacebar shortcuts.
 // @author       Jon
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23071412%22%2F%3E%3Cpath%20d%3D%22M23%2018v28l24-14z%22%20fill%3D%22%2335df86%22%2F%3E%3Crect%20x%3D%2216%22%20y%3D%2250%22%20width%3D%2232%22%20height%3D%224%22%20rx%3D%222%22%20fill%3D%22%237ce8ff%22%2F%3E%3C%2Fsvg%3E
 // @updateURL    https://raw.githubusercontent.com/jondereck/sub-stream/main/userscript/sub-stream-imported-sync.user.js
@@ -14,12 +14,15 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        GM_download
 // @grant        unsafeWindow
 // @connect      www.subtitlecat.com
 // @connect      subtitlecat.com
 // @connect      strem.io
 // @connect      opensubtitles.org
 // @connect      dl.opensubtitles.org
+// @connect      api.github.com
+// @connect      *
 // ==/UserScript==
 
 (function () {
@@ -32,21 +35,31 @@
   // =========================================================================
   // Constants & Configuration
   // =========================================================================
-  const VERSION = '2.7.0';
+  const VERSION = '2.9.0';
   const SUBTITLE_CAT_BASE = 'https://www.subtitlecat.com';
   const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
   const OPENSUBS_V3_BASE = 'https://opensubtitles-v3.strem.io';
+  const GITHUB_API_BASE = 'https://api.github.com';
   const SUBTITLE_CAT_LIMIT = 12;
   const SEARCH_LANGS = new Set(['en', 'tl', 'orig']);
   const SEARCH_SOURCES = new Set(['auto', 'opensubs', 'subtitlecat']);
   const VOLUME_BOOSTS = new Set([1, 1.5, 2]);
   const SEEK_STEPS = new Set([5, 10, 15, 30]);
-  const SCREEN_ORIENTATIONS = new Set(['landscape', 'portrait']);
+  const SCREEN_ORIENTATIONS = new Set(['auto', 'landscape', 'portrait']);
+  const MIN_ZOOM = 0.75;
+  const MAX_ZOOM = 3.0;
+  const DEFAULT_ZOOM = 1.0;
   const PROTOCOL_KEY = '__subStreamImportedSync';
   const SETTINGS_KEY = 'substream.imported.settings.v1';
   const LAST_SUB_KEY = 'substream.imported.lastSub.v1';
   const RESUME_POS_KEY = 'substream.imported.resumePos.v1';
+  const HISTORY_KEY = 'substream.imported.history.v1';
+  const PENDING_RESUME_KEY = 'substream.imported.pendingResume.v1';
+  const SYNC_CFG_KEY = 'substream.imported.syncCfg.v1';
   const MAX_RESUME_ENTRIES = 80;
+  const MAX_HISTORY_ENTRIES = 100;
+  const HISTORY_TOMBSTONE_TTL_MS = 30 * 86400 * 1000;
+  const SYNC_GIST_FILENAME = 'substream-sync.json';
   const OVERLAY_ID = 'sub-stream-imported-overlay';
   const OVERLAY_STYLE_ID = 'sub-stream-imported-overlay-style';
   const CUE_STYLE_ID = 'sub-stream-imported-cue-style';
@@ -182,6 +195,7 @@
       volumeBoost: 1, // 1 | 1.5 | 2
       autoTakeoverFullscreen: false,
       autoLoadSub: true,
+      preferredOrientation: 'landscape', // 'auto' | 'landscape' | 'portrait'
     };
   }
 
@@ -263,19 +277,35 @@
     } catch (_) { /* ignore */ }
   }
 
-  function loadResumeTime(urlKey = currentPageKey()) {
+  function loadResumeTime(urlKey = activeHistoryPageUrl()) {
     if (!urlKey || isYouTubeHost()) return 0;
+    const histRec = getHistoryEntryForUrl(urlKey);
+    if (histRec && Number.isFinite(Number(histRec.currentTime)) && Number(histRec.currentTime) >= 15) {
+      const d = Number(histRec.duration) || 0;
+      if (!d || (Number(histRec.currentTime) / d) < 0.95) {
+        return Number(histRec.currentTime);
+      }
+    }
+    const norm = normalizeHistoryUrl(urlKey) || urlKey;
     const map = loadResumeMap();
-    const rec = map[urlKey];
+    const rec = map[urlKey] || map[norm];
     if (!rec || !Number.isFinite(Number(rec.t))) return 0;
     return Number(rec.t) >= 15 ? Number(rec.t) : 0;
   }
 
-  function saveResumeTime(timeS, durS, urlKey = currentPageKey()) {
+  function saveResumeTime(timeS, durS, urlKey = activeHistoryPageUrl(), meta = {}) {
     if (!urlKey || isYouTubeHost()) return;
     const t = Number(timeS) || 0;
     const d = Number(durS) || 0;
-    if (!Number.isFinite(d) || d < 90) return;
+    if (!Number.isFinite(d) || d < 30) return;
+    recordWatchHistory({
+      url: urlKey,
+      title: meta.title || activeHistoryTitle(),
+      currentTime: t,
+      duration: d,
+      subtitleName: meta.subtitleName || '',
+    });
+    if (d < 90) return;
     const map = loadResumeMap();
     if (t < 15 || t / d >= 0.95) {
       if (urlKey in map) {
@@ -295,6 +325,710 @@
       delete map[urlKey];
       writeResumeMap(map);
     }
+  }
+
+  function activeHistoryPageUrl() {
+    if (!IS_TOP && typeof overlayState !== 'undefined' && overlayState && overlayState.topPageUrl) {
+      return overlayState.topPageUrl;
+    }
+    return normalizeHistoryUrl(currentPageKey()) || currentPageKey();
+  }
+
+  function activeHistoryTitle() {
+    if (!IS_TOP && typeof overlayState !== 'undefined' && overlayState && overlayState.topPageTitle) {
+      return overlayState.topPageTitle;
+    }
+    try { return (typeof document !== 'undefined' && document.title) || ''; } catch (_) { return ''; }
+  }
+
+  function setPendingResume(entry) {
+    if (!entry || !entry.url) return false;
+    const normUrl = normalizeHistoryUrl(entry.url);
+    const t = Math.floor(Number(entry.currentTime) || 0);
+    if (!normUrl || t < 5) {
+      storeSetJson(PENDING_RESUME_KEY, null);
+      return false;
+    }
+    return storeSetJson(PENDING_RESUME_KEY, {
+      url: normUrl,
+      currentTime: t,
+      at: Date.now(),
+    });
+  }
+
+  function getPendingResumeForUrl(targetUrl = activeHistoryPageUrl()) {
+    const raw = storeGetJson(PENDING_RESUME_KEY, null);
+    if (!raw || typeof raw !== 'object' || !raw.url) return null;
+    const age = Date.now() - (Number(raw.at) || 0);
+    if (age < 0 || age > 5 * 60 * 1000) {
+      storeSetJson(PENDING_RESUME_KEY, null);
+      return null;
+    }
+    const normTarget = normalizeHistoryUrl(targetUrl);
+    if (!normTarget || normalizeHistoryUrl(raw.url) !== normTarget) return null;
+    const t = Math.floor(Number(raw.currentTime) || 0);
+    return t >= 5 ? { url: normTarget, currentTime: t, at: Number(raw.at) || Date.now() } : null;
+  }
+
+  function clearPendingResume() {
+    storeSetJson(PENDING_RESUME_KEY, null);
+  }
+
+  let lastPassiveHistSaveAt = 0;
+  function recordPassiveVideoProgress(ev) {
+    const vid = ev && ev.target && ev.target.tagName === 'VIDEO' ? ev.target : null;
+    if (!vid || isYouTubeHost() || (unifiedPlayer && unifiedPlayer.active)) return;
+    const cur = Number(vid.currentTime) || 0;
+    const dur = Number(vid.duration) || 0;
+    const now = Date.now();
+    if (dur >= 30 && cur >= 5 && now - lastPassiveHistSaveAt >= 5000) {
+      lastPassiveHistSaveAt = now;
+      saveResumeTime(cur, dur, activeHistoryPageUrl(), {
+        title: overlayState.pageQueryHint || activeHistoryTitle(),
+      });
+    }
+  }
+
+  function trySeekVideoElement(video, targetTimeS) {
+    if (!video || !Number.isFinite(Number(targetTimeS)) || Number(targetTimeS) < 1) return false;
+    const dur = Number(video.duration);
+    if (Number.isFinite(dur) && dur > 0) {
+      const clamped = clamp(Number(targetTimeS), 0, Math.max(0, dur - 2), 0);
+      try {
+        video.currentTime = clamped;
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function applyPendingResumeToVideo(video, onApplied) {
+    if (!video || isYouTubeHost()) return false;
+    const pending = getPendingResumeForUrl(activeHistoryPageUrl());
+    if (!pending) return false;
+
+    const attempt = () => {
+      const livePending = getPendingResumeForUrl(activeHistoryPageUrl());
+      if (!livePending) return false;
+      const cur = Number(video.currentTime) || 0;
+      const dur = Number(video.duration);
+      if (!Number.isFinite(dur) || dur <= 0 || Number(video.readyState || 0) < 1) {
+        return false;
+      }
+      if (Math.abs(cur - livePending.currentTime) <= 5) {
+        clearPendingResume();
+        if (typeof onApplied === 'function') onApplied(livePending.currentTime);
+        return true;
+      }
+      if (cur < 15 || !video.__ssPendingAppliedAt) {
+        const ok = trySeekVideoElement(video, livePending.currentTime);
+        if (ok) {
+          video.__ssPendingAppliedAt = Date.now();
+          if (typeof onApplied === 'function') onApplied(livePending.currentTime);
+        }
+        return ok;
+      }
+      clearPendingResume();
+      return true;
+    };
+
+    if (!video.__ssPendingHooked) {
+      video.__ssPendingHooked = true;
+      const onReady = () => {
+        attempt();
+        // Clear pending lock cleanly once playback settles past seek target
+        const live = getPendingResumeForUrl(activeHistoryPageUrl());
+        if (live && video.__ssPendingAppliedAt && !video.paused && (Date.now() - video.__ssPendingAppliedAt > 2500)) {
+          clearPendingResume();
+        }
+      };
+      try {
+        video.addEventListener('loadedmetadata', onReady);
+        video.addEventListener('canplay', onReady);
+        video.addEventListener('playing', onReady);
+        video.addEventListener('seeked', () => {
+          const live = getPendingResumeForUrl(activeHistoryPageUrl());
+          if (live && Math.abs((Number(video.currentTime) || 0) - live.currentTime) <= 5) {
+            clearPendingResume();
+          }
+        });
+      } catch (_) { /* ignore */ }
+    }
+    return attempt();
+  }
+
+  function resumeHistoryItem(item) {
+    if (!item || !item.url) return false;
+    const targetUrl = normalizeHistoryUrl(item.url) || String(item.url);
+    const targetTime = Math.floor(Number(item.currentTime) || 0);
+    const curPage = activeHistoryPageUrl();
+
+    // 1. Same page already open -> seek active video directly without reloading page!
+    if (curPage && targetUrl === curPage) {
+      if (unifiedPlayer && unifiedPlayer.active && unifiedPlayer.video) {
+        if (trySeekVideoElement(unifiedPlayer.video, targetTime)) {
+          unifiedPlayer.resumeOfferTime = 0;
+          unifiedPlayer.ccOpen = false;
+          unifiedPlayer.showToast(`Resumed ${formatClockTime(targetTime)}`);
+          unifiedPlayer.renderUi();
+          return true;
+        }
+      }
+      if (IS_TOP && topController) {
+        const best = topController.getBestVideoTarget();
+        if (best && best.kind === 'remote' && best.frameId) {
+          const remote = topController.remoteFrames.get(best.frameId);
+          if (remote && remote.source) {
+            postToFrame(remote.source, { type: 'frame:seek-to', frameId: best.frameId, time: targetTime });
+            topController.setDrawerOpen(false);
+            return true;
+          }
+        } else if (best && best.kind === 'local' && best.video) {
+          if (trySeekVideoElement(best.video, targetTime)) {
+            topController.setStatus(`Resumed at ${formatClockTime(targetTime)}.`, 'ok');
+            topController.setDrawerOpen(false);
+            return true;
+          }
+        }
+      }
+      const localInfo = pickPrimaryVideoInfo();
+      if (localInfo && localInfo.video && trySeekVideoElement(localInfo.video, targetTime)) {
+        if (!IS_TOP && unifiedPlayer) {
+          unifiedPlayer.ccOpen = false;
+          unifiedPlayer.showToast(`Resumed ${formatClockTime(targetTime)}`);
+          unifiedPlayer.renderUi();
+        }
+        return true;
+      }
+    }
+
+    // 2. Navigate to target URL and arm automatic seek once the video loads
+    setPendingResume({ url: targetUrl, currentTime: targetTime });
+    if (!IS_TOP) {
+      postToTop({ type: 'history:navigate', url: targetUrl });
+      return true;
+    }
+    try {
+      window.location.href = targetUrl;
+    } catch (_) {
+      if (typeof window.open === 'function') window.open(targetUrl, '_blank', 'noopener');
+    }
+    return true;
+  }
+
+  // =========================================================================
+  // Non-YouTube Watch History & Cross-Device Cloud Sync (Private GitHub Gist)
+  // =========================================================================
+  const HISTORY_KEEP_QUERY_KEYS = new Set(['v', 'id', 'ep', 'episode', 's', 'e', 'p', 'part', 'url', 'src', 'viewkey', 'list']);
+
+  function isYouTubeUrlHostname(hostname) {
+    return /(?:^|\.)youtube(?:-nocookie)?\.com$|(?:^|\.)youtu\.be$/i.test(String(hostname || ''));
+  }
+
+  function normalizeHistoryUrl(rawUrl) {
+    try {
+      const base = (typeof window !== 'undefined' && window.location && window.location.href) || 'https://example.com/';
+      const u = new URL(String(rawUrl || base), base);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      if (isYouTubeUrlHostname(u.hostname)) return '';
+      const kept = new URLSearchParams();
+      u.searchParams.forEach((val, key) => {
+        const lk = String(key || '').toLowerCase();
+        if (HISTORY_KEEP_QUERY_KEYS.has(lk)) kept.set(key, val);
+      });
+      const qs = kept.toString();
+      return `${u.origin}${u.pathname}${qs ? '?' + qs : ''}`;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function cleanHistoryTitle(rawTitle, rawUrl) {
+    const cleaned = String(rawTitle || '')
+      .replace(/\s*[\|\-–—]\s*(watch|stream|free|online|hd|full|movie|episode|video).*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned) return cleaned.slice(0, 96);
+    try {
+      const u = new URL(rawUrl);
+      return (u.hostname + (u.pathname && u.pathname !== '/' ? u.pathname : '')).slice(0, 72);
+    } catch (_) {
+      return 'Watched Video';
+    }
+  }
+
+  function loadHistoryStore() {
+    const raw = storeGetJson(HISTORY_KEY, null);
+    const items = raw && typeof raw === 'object' && raw.items && typeof raw.items === 'object' ? { ...raw.items } : {};
+    const deleted = raw && typeof raw === 'object' && raw.deleted && typeof raw.deleted === 'object' ? { ...raw.deleted } : {};
+    return {
+      v: 1,
+      updatedAt: Number(raw && raw.updatedAt) || 0,
+      items,
+      deleted,
+    };
+  }
+
+  function pruneAndWriteHistoryStore(store) {
+    const now = Date.now();
+    const items = {};
+    const rawItems = store && store.items && typeof store.items === 'object' ? store.items : {};
+    const validEntries = [];
+    for (const [k, rec] of Object.entries(rawItems)) {
+      const normKey = normalizeHistoryUrl((rec && rec.url) || k);
+      if (!normKey || !rec || typeof rec !== 'object') continue;
+      const updatedAt = Number(rec.updatedAt) || 0;
+      const dur = Math.max(0, Math.floor(Number(rec.duration) || 0));
+      const cur = clamp(Math.floor(Number(rec.currentTime) || 0), 0, dur || 864000, 0);
+      validEntries.push({
+        key: normKey,
+        entry: {
+          url: normKey,
+          title: cleanHistoryTitle(rec.title, normKey),
+          host: String(rec.host || '').slice(0, 64) || (() => { try { return new URL(normKey).hostname; } catch (_) { return ''; } })(),
+          currentTime: cur,
+          duration: dur,
+          subtitleName: String(rec.subtitleName || '').slice(0, 80),
+          updatedAt: updatedAt || now,
+        },
+      });
+    }
+    validEntries.sort((a, b) => b.entry.updatedAt - a.entry.updatedAt);
+    for (const row of validEntries.slice(0, MAX_HISTORY_ENTRIES)) {
+      items[row.key] = row.entry;
+    }
+
+    const deleted = {};
+    const rawDeleted = store && store.deleted && typeof store.deleted === 'object' ? store.deleted : {};
+    for (const [k, ts] of Object.entries(rawDeleted)) {
+      const t = Number(ts) || 0;
+      const normKey = normalizeHistoryUrl(k);
+      if (normKey && t > 0 && (now - t) <= HISTORY_TOMBSTONE_TTL_MS) {
+        deleted[normKey] = t;
+      }
+    }
+
+    const out = {
+      v: 1,
+      updatedAt: Number(store && store.updatedAt) || now,
+      items,
+      deleted,
+    };
+    storeSetJson(HISTORY_KEY, out);
+    return out;
+  }
+
+  function getHistoryEntryForUrl(rawUrl) {
+    const key = normalizeHistoryUrl(rawUrl || (typeof window !== 'undefined' && window.location && window.location.href));
+    if (!key) return null;
+    const store = loadHistoryStore();
+    return store.items[key] || null;
+  }
+
+  function recordWatchHistory(input = {}) {
+    try {
+      if (isYouTubeHost()) return null;
+      const rawUrl = input.url || (typeof window !== 'undefined' && window.location && window.location.href) || '';
+      const urlKey = normalizeHistoryUrl(rawUrl);
+      if (!urlKey) return null;
+      const dur = Math.floor(Number(input.duration) || 0);
+      const cur = Math.floor(Number(input.currentTime) || 0);
+      if (!Number.isFinite(dur) || dur < 30 || cur < 5) return null;
+
+      const store = loadHistoryStore();
+      const prev = store.items[urlKey] || {};
+      const now = Date.now();
+      let host = '';
+      try { host = new URL(urlKey).hostname.replace(/^www\./i, ''); } catch (_) { /* ignore */ }
+      const rawTitle = input.title || prev.title || (typeof document !== 'undefined' ? document.title : '');
+      const title = cleanHistoryTitle(rawTitle, urlKey);
+      const subtitleName = String(input.subtitleName || prev.subtitleName || '').slice(0, 80);
+
+      store.items[urlKey] = {
+        url: urlKey,
+        title,
+        host: host || prev.host || '',
+        currentTime: clamp(cur, 0, dur, 0),
+        duration: dur,
+        subtitleName,
+        updatedAt: now,
+      };
+      if (store.deleted && (urlKey in store.deleted)) {
+        delete store.deleted[urlKey];
+      }
+      store.updatedAt = now;
+      const written = pruneAndWriteHistoryStore(store);
+      scheduleAutoSyncPush(15000);
+      return written.items[urlKey] || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function deleteHistoryEntry(urlKey) {
+    const key = normalizeHistoryUrl(urlKey);
+    if (!key) return loadHistoryStore();
+    const store = loadHistoryStore();
+    const now = Date.now();
+    delete store.items[key];
+    store.deleted[key] = now;
+    store.updatedAt = now;
+    const written = pruneAndWriteHistoryStore(store);
+    scheduleAutoSyncPush(800);
+    return written;
+  }
+
+  function clearAllHistoryEntries() {
+    const store = loadHistoryStore();
+    const now = Date.now();
+    for (const k of Object.keys(store.items)) {
+      store.deleted[k] = now;
+    }
+    store.items = {};
+    store.updatedAt = now;
+    const written = pruneAndWriteHistoryStore(store);
+    scheduleAutoSyncPush(800);
+    return written;
+  }
+
+  function getSortedHistoryList(filterQuery = '') {
+    const store = loadHistoryStore();
+    const q = String(filterQuery || '').trim().toLowerCase();
+    const list = Object.values(store.items).filter((item) => {
+      if (!item || !item.url) return false;
+      if (!q) return true;
+      const hay = `${item.title || ''} ${item.host || ''} ${item.subtitleName || ''} ${item.url}`.toLowerCase();
+      return hay.includes(q);
+    });
+    list.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+    return list;
+  }
+
+  function formatRelativeTime(ms) {
+    const diff = Math.max(0, Date.now() - (Number(ms) || 0));
+    if (diff < 60000) return 'Just now';
+    const min = Math.floor(diff / 60000);
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return `${hr}h ago`;
+    const d = Math.floor(hr / 24);
+    if (d < 30) return `${d}d ago`;
+    return `${Math.floor(d / 30)}mo ago`;
+  }
+
+  function mergeSyncPayloads(localStore, remoteStore) {
+    const loc = localStore && typeof localStore === 'object' ? localStore : { items: {}, deleted: {}, updatedAt: 0 };
+    const rem = remoteStore && typeof remoteStore === 'object' ? remoteStore : { items: {}, deleted: {}, updatedAt: 0 };
+    const now = Date.now();
+    const mergedDeleted = {};
+    const collectDeleted = (src) => {
+      if (!src) return;
+      for (const [k, ts] of Object.entries(src)) {
+        const key = normalizeHistoryUrl(k);
+        const t = Number(ts) || 0;
+        if (key && t > 0 && (now - t) <= HISTORY_TOMBSTONE_TTL_MS) {
+          mergedDeleted[key] = Math.max(mergedDeleted[key] || 0, t);
+        }
+      }
+    };
+    collectDeleted(loc.deleted);
+    collectDeleted(rem.deleted);
+
+    const candidateItems = {};
+    const collectItems = (src) => {
+      if (!src) return;
+      for (const [k, item] of Object.entries(src)) {
+        if (!item || typeof item !== 'object') continue;
+        const key = normalizeHistoryUrl(item.url || k);
+        if (!key) continue;
+        const ts = Number(item.updatedAt) || 0;
+        const delTs = mergedDeleted[key] || 0;
+        if (delTs > ts) continue;
+        const cur = candidateItems[key];
+        if (!cur || ts > (Number(cur.updatedAt) || 0)) {
+          candidateItems[key] = { ...item, url: key, updatedAt: ts };
+        }
+      }
+    };
+    collectItems(loc.items);
+    collectItems(rem.items);
+
+    const merged = {
+      v: 1,
+      updatedAt: Math.max(Number(loc.updatedAt) || 0, Number(rem.updatedAt) || 0, now),
+      items: candidateItems,
+      deleted: mergedDeleted,
+    };
+
+    const locSig = JSON.stringify({ items: loc.items || {}, deleted: loc.deleted || {} });
+    const remSig = JSON.stringify({ items: rem.items || {}, deleted: rem.deleted || {} });
+    const mergedSig = JSON.stringify({ items: merged.items, deleted: merged.deleted });
+    return {
+      store: merged,
+      localChanged: mergedSig !== locSig,
+      remoteNeedsPush: mergedSig !== remSig,
+    };
+  }
+
+  function loadSyncConfig() {
+    const raw = storeGetJson(SYNC_CFG_KEY, null);
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const provider = src.provider === 'gist' || src.provider === 'custom' ? src.provider : 'none';
+    return {
+      provider,
+      token: String(src.token || '').trim(),
+      gistId: String(src.gistId || '').trim(),
+      customUrl: String(src.customUrl || '').trim(),
+      autoSync: src.autoSync !== false,
+      lastSyncAt: Number(src.lastSyncAt) || 0,
+      lastSyncStatus: String(src.lastSyncStatus || ''),
+      lastSyncError: String(src.lastSyncError || ''),
+    };
+  }
+
+  function saveSyncConfig(next) {
+    const cur = loadSyncConfig();
+    const merged = {
+      ...cur,
+      ...(next && typeof next === 'object' ? next : {}),
+    };
+    merged.token = String(merged.token || '').trim();
+    merged.gistId = String(merged.gistId || '').trim();
+    merged.customUrl = String(merged.customUrl || '').trim();
+    if (merged.provider !== 'gist' && merged.provider !== 'custom') merged.provider = 'none';
+    storeSetJson(SYNC_CFG_KEY, merged);
+    return merged;
+  }
+
+  function encodePairingCode(cfg) {
+    const payload = JSON.stringify({
+      p: cfg.provider === 'custom' ? 'custom' : 'gist',
+      g: String(cfg.gistId || '').trim(),
+      u: String(cfg.customUrl || '').trim(),
+      t: String(cfg.token || '').trim(),
+    });
+    try {
+      const b64 = btoa(unescape(encodeURIComponent(payload)));
+      return `SSYNC1:${b64}`;
+    } catch (_) {
+      return `SSYNC1:${payload}`;
+    }
+  }
+
+  function decodePairingCode(rawCode) {
+    const txt = String(rawCode || '').trim();
+    if (!txt) return null;
+    try {
+      let jsonStr = txt;
+      if (txt.startsWith('SSYNC1:')) {
+        const body = txt.slice(7).trim();
+        jsonStr = body.startsWith('{') ? body : decodeURIComponent(escape(atob(body)));
+      }
+      const parsed = JSON.parse(jsonStr);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const provider = parsed.p === 'custom' ? 'custom' : 'gist';
+      const gistId = String(parsed.g || '').trim();
+      const customUrl = String(parsed.u || '').trim();
+      const token = String(parsed.t || '').trim();
+      if (provider === 'gist' && (!gistId || !token)) return null;
+      if (provider === 'custom' && !customUrl) return null;
+      return { provider, gistId, customUrl, token, autoSync: true };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function gmHttpJsonRequest({ method = 'GET', url, headers = {}, body = null, timeoutMs = 12000 }) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method,
+          url,
+          headers,
+          data: body == null ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+          timeout: timeoutMs,
+          onload: (res) => {
+            const status = Number(res.status) || 0;
+            let data = null;
+            try { data = res.responseText ? JSON.parse(res.responseText) : null; } catch (_) { data = null; }
+            if (status >= 200 && status < 300) {
+              resolve({ status, data, text: res.responseText || '' });
+            } else {
+              const msg = (data && (data.message || data.error)) || `HTTP ${status}`;
+              reject(new Error(String(msg)));
+            }
+          },
+          onerror: () => reject(new Error('Network error during sync')),
+          ontimeout: () => reject(new Error('Sync request timed out')),
+        });
+        return;
+      }
+      reject(new Error('GM_xmlhttpRequest unavailable'));
+    });
+  }
+
+  const syncRuntime = {
+    inFlight: null,
+    pushTimer: null,
+    listeners: new Set(),
+  };
+
+  function subscribeSyncUpdates(fn) {
+    if (typeof fn === 'function') syncRuntime.listeners.add(fn);
+    return () => syncRuntime.listeners.delete(fn);
+  }
+
+  function notifySyncListeners() {
+    for (const fn of syncRuntime.listeners) {
+      try { fn(); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function scheduleAutoSyncPush(delayMs = 15000) {
+    try {
+      const cfg = loadSyncConfig();
+      if (cfg.provider === 'none' || !cfg.autoSync) return;
+      if (cfg.provider === 'gist' && (!cfg.token || !cfg.gistId)) return;
+      if (cfg.provider === 'custom' && !cfg.customUrl) return;
+      if (syncRuntime.pushTimer) clearTimeout(syncRuntime.pushTimer);
+      syncRuntime.pushTimer = setTimeout(() => {
+        syncRuntime.pushTimer = null;
+        runCloudSyncNow({ reason: 'auto-push' }).catch(() => {});
+      }, Math.max(400, Number(delayMs) || 15000));
+    } catch (_) { /* ignore */ }
+  }
+
+  async function createSyncGist(token, initialStore = loadHistoryStore()) {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken) throw new Error('Enter a GitHub token with gist scope.');
+    const content = JSON.stringify(pruneAndWriteHistoryStore(initialStore), null, 2);
+    const res = await gmHttpJsonRequest({
+      method: 'POST',
+      url: `${GITHUB_API_BASE}/gists`,
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+      },
+      body: {
+        description: 'Sub Stream Cross-Device Sync (Private)',
+        public: false,
+        files: {
+          [SYNC_GIST_FILENAME]: { content },
+        },
+      },
+    });
+    const gistId = res && res.data && res.data.id ? String(res.data.id) : '';
+    if (!gistId) throw new Error('GitHub did not return a Gist ID.');
+    const nextCfg = saveSyncConfig({
+      provider: 'gist',
+      token: cleanToken,
+      gistId,
+      autoSync: true,
+      lastSyncAt: Date.now(),
+      lastSyncStatus: 'Synced',
+      lastSyncError: '',
+    });
+    notifySyncListeners();
+    return nextCfg;
+  }
+
+  async function runCloudSyncNow(options = {}) {
+    if (syncRuntime.inFlight) return syncRuntime.inFlight;
+    const cfg = loadSyncConfig();
+    if (cfg.provider === 'none') {
+      return { ok: false, skipped: true, reason: 'Sync not configured' };
+    }
+    if (cfg.provider === 'gist' && (!cfg.token || !cfg.gistId)) {
+      return { ok: false, error: 'Missing GitHub token or Gist ID' };
+    }
+    if (cfg.provider === 'custom' && !cfg.customUrl) {
+      return { ok: false, error: 'Missing custom sync URL' };
+    }
+
+    const work = (async () => {
+      try {
+        saveSyncConfig({ lastSyncStatus: 'Syncing...', lastSyncError: '' });
+        notifySyncListeners();
+
+        let remoteStore = null;
+        if (cfg.provider === 'gist') {
+          const getRes = await gmHttpJsonRequest({
+            method: 'GET',
+            url: `${GITHUB_API_BASE}/gists/${encodeURIComponent(cfg.gistId)}`,
+            headers: {
+              Authorization: `Bearer ${cfg.token}`,
+              Accept: 'application/vnd.github+json',
+            },
+          });
+          const fileObj = getRes && getRes.data && getRes.data.files ? getRes.data.files[SYNC_GIST_FILENAME] : null;
+          if (fileObj && typeof fileObj.content === 'string' && fileObj.content.trim()) {
+            try { remoteStore = JSON.parse(fileObj.content); } catch (_) { remoteStore = null; }
+          }
+        } else if (cfg.provider === 'custom') {
+          const headers = { Accept: 'application/json' };
+          if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+          const getRes = await gmHttpJsonRequest({ method: 'GET', url: cfg.customUrl, headers });
+          remoteStore = getRes && getRes.data && typeof getRes.data === 'object' ? getRes.data : null;
+        }
+
+        const localStore = loadHistoryStore();
+        const { store: mergedStore, localChanged, remoteNeedsPush } = mergeSyncPayloads(localStore, remoteStore);
+        const finalStore = pruneAndWriteHistoryStore(mergedStore);
+
+        if (remoteNeedsPush || !remoteStore) {
+          const payloadText = JSON.stringify(finalStore, null, 2);
+          if (cfg.provider === 'gist') {
+            await gmHttpJsonRequest({
+              method: 'PATCH',
+              url: `${GITHUB_API_BASE}/gists/${encodeURIComponent(cfg.gistId)}`,
+              headers: {
+                Authorization: `Bearer ${cfg.token}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+              },
+              body: {
+                files: {
+                  [SYNC_GIST_FILENAME]: { content: payloadText },
+                },
+              },
+            });
+          } else if (cfg.provider === 'custom') {
+            const headers = { 'Content-Type': 'application/json' };
+            if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+            await gmHttpJsonRequest({ method: 'PUT', url: cfg.customUrl, headers, body: payloadText });
+          }
+        }
+
+        saveSyncConfig({
+          lastSyncAt: Date.now(),
+          lastSyncStatus: 'Synced',
+          lastSyncError: '',
+        });
+        notifySyncListeners();
+        return {
+          ok: true,
+          localChanged,
+          pushed: Boolean(remoteNeedsPush || !remoteStore),
+          count: Object.keys(finalStore.items).length,
+        };
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Sync failed';
+        saveSyncConfig({
+          lastSyncStatus: 'Error',
+          lastSyncError: msg,
+        });
+        notifySyncListeners();
+        return { ok: false, error: msg };
+      } finally {
+        syncRuntime.inFlight = null;
+      }
+    })();
+
+    syncRuntime.inFlight = work;
+    return work;
   }
 
   // =========================================================================
@@ -394,6 +1128,9 @@
       autoLoadSub: typeof src.autoLoadSub === 'boolean'
         ? src.autoLoadSub
         : base.autoLoadSub,
+      preferredOrientation: SCREEN_ORIENTATIONS.has(src.preferredOrientation)
+        ? src.preferredOrientation
+        : base.preferredOrientation,
     };
   }
 
@@ -1715,6 +2452,8 @@
     fsSearchResults: [],
     fsSearchFallback: null, // { title, detailUrl, readyTracks }
     pageQueryHint: '',
+    topPageUrl: '',
+    topPageTitle: '',
     renderLoopId: null,
     videoEventCleanup: null,
     lastRenderedKey: '',
@@ -2396,6 +3135,14 @@
     } else if (name === 'stats') {
       svg.appendChild(make('path', { d: 'M12 14l4-4' }));
       svg.appendChild(make('path', { d: 'M3.34 19a10 10 0 1 1 17.32 0' }));
+    } else if (name === 'history') {
+      svg.appendChild(make('path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' }));
+      svg.appendChild(make('polyline', { points: '3 3 3 8 8 8' }));
+      svg.appendChild(make('polyline', { points: '12 7 12 12 15.5 14' }));
+    } else if (name === 'download') {
+      svg.appendChild(make('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }));
+      svg.appendChild(make('polyline', { points: '7 10 12 15 17 10' }));
+      svg.appendChild(make('line', { x1: 12, y1: 15, x2: 12, y2: 3 }));
     }
     return svg;
   }
@@ -4109,6 +4856,450 @@
     }
   }
 
+  // =========================================================================
+  // Passive Media Stream Sniffer & 3-Tier Video / Subtitle Downloader (v2.9.0)
+  // =========================================================================
+  const MAX_SNIFFED_STREAMS = 12;
+  const HLS_MOBILE_WARN_BYTES = 450 * 1024 * 1024;
+  const sniffedStreams = []; // { url, kind: 'hls' | 'direct', at }
+  let mediaSnifferInstalled = false;
+
+  function classifyMediaUrl(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s || /^blob:|^data:|^javascript:/i.test(s)) return '';
+    if (!/^https?:\/\//i.test(s)) return '';
+    if (/\.m3u8(?:$|\?|#)/i.test(s) || /\/manifest\.m3u8|master\.m3u8|playlist\.m3u8/i.test(s)) return 'hls';
+    if (/\.(mp4|webm|m4v|mov)(?:$|\?|#)/i.test(s)) return 'direct';
+    return '';
+  }
+
+  function recordSniffedMediaUrl(rawUrl) {
+    try {
+      const base = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+      const abs = base ? new URL(String(rawUrl || ''), base).href : String(rawUrl || '');
+      const kind = classifyMediaUrl(abs);
+      if (!kind) return false;
+      // Skip tiny ad/tracking fragments or duplicate entries
+      if (/doubleclick|googlesyndication|googleads|analytics|previews?\.mp4/i.test(abs)) return false;
+      const idx = sniffedStreams.findIndex((it) => it.url === abs);
+      if (idx !== -1) sniffedStreams.splice(idx, 1);
+      sniffedStreams.unshift({ url: abs, kind, at: Date.now() });
+      if (sniffedStreams.length > MAX_SNIFFED_STREAMS) sniffedStreams.length = MAX_SNIFFED_STREAMS;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function installPassiveMediaSniffer() {
+    if (mediaSnifferInstalled) return;
+    mediaSnifferInstalled = true;
+    try {
+      const win = (typeof RAW_WINDOW !== 'undefined' && RAW_WINDOW) || window;
+      if (win && typeof win.fetch === 'function') {
+        const origFetch = win.fetch;
+        win.fetch = function (input, init) {
+          try {
+            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            if (url) recordSniffedMediaUrl(url);
+          } catch (_) { /* ignore */ }
+          return origFetch.call(this, input, init);
+        };
+      }
+      if (win && win.XMLHttpRequest && win.XMLHttpRequest.prototype && typeof win.XMLHttpRequest.prototype.open === 'function') {
+        const origOpen = win.XMLHttpRequest.prototype.open;
+        win.XMLHttpRequest.prototype.open = function (method, url) {
+          try {
+            if (url) recordSniffedMediaUrl(url);
+          } catch (_) { /* ignore */ }
+          return origOpen.apply(this, arguments);
+        };
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function scanPerformanceMediaEntries() {
+    try {
+      const perf = (typeof performance !== 'undefined' && performance) || (RAW_WINDOW && RAW_WINDOW.performance);
+      if (!perf || typeof perf.getEntriesByType !== 'function') return;
+      const entries = perf.getEntriesByType('resource') || [];
+      for (let i = Math.max(0, entries.length - 80); i < entries.length; i += 1) {
+        const name = entries[i] && entries[i].name;
+        if (name) recordSniffedMediaUrl(name);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function sanitizeDownloadFilename(rawTitle, ext = 'mp4') {
+    const cleanExt = String(ext || 'mp4').replace(/^\.+/, '').toLowerCase() || 'mp4';
+    const base = String(rawTitle || 'sub-stream-video')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/\.+$/, '')
+      .slice(0, 72)
+      .trim() || 'sub-stream-video';
+    return `${base}.${cleanExt}`;
+  }
+
+  function formatSrtTimestamp(ms) {
+    const safe = Math.max(0, Math.round(Number(ms) || 0));
+    const h = Math.floor(safe / 3600000);
+    const m = Math.floor((safe % 3600000) / 60000);
+    const s = Math.floor((safe % 60000) / 1000);
+    const rem = safe % 1000;
+    const pad2 = (n) => String(n).padStart(2, '0');
+    return `${pad2(h)}:${pad2(m)}:${pad2(s)},${String(rem).padStart(3, '0')}`;
+  }
+
+  function exportCuesToSrt(cues, delayMs = 0) {
+    if (!Array.isArray(cues) || !cues.length) return '';
+    const offset = Number(delayMs) || 0;
+    const blocks = [];
+    for (let i = 0; i < cues.length; i += 1) {
+      const c = cues[i];
+      if (!c) continue;
+      const start = Math.max(0, (Number(c.startMs) || 0) + offset);
+      const end = Math.max(start + 100, (Number(c.endMs) || 0) + offset);
+      const text = String(c.text || '').trim();
+      if (!text) continue;
+      blocks.push(`${blocks.length + 1}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${text}`);
+    }
+    return blocks.join('\n\n') + (blocks.length ? '\n' : '');
+  }
+
+  function parseHlsPlaylist(text, baseUrl) {
+    const raw = String(text || '');
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const resolve = (rel) => {
+      try { return new URL(rel, baseUrl).href; } catch (_) { return rel; }
+    };
+
+    // Detect non-NONE DRM/AES encryption
+    let encrypted = false;
+    let encryptMethod = '';
+    for (const line of lines) {
+      if (line.startsWith('#EXT-X-KEY:')) {
+        const m = line.match(/METHOD=([^,]+)/i);
+        const method = m ? m[1].trim().toUpperCase() : '';
+        if (method && method !== 'NONE') {
+          encrypted = true;
+          encryptMethod = method;
+          break;
+        }
+      }
+    }
+
+    // Master playlist -> select highest bandwidth variant
+    if (raw.includes('#EXT-X-STREAM-INF')) {
+      const variants = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        if (!lines[i].startsWith('#EXT-X-STREAM-INF:')) continue;
+        const bwMatch = lines[i].match(/BANDWIDTH=(\d+)/i);
+        const resMatch = lines[i].match(/RESOLUTION=(\d+x\d+)/i);
+        let nextUri = '';
+        for (let j = i + 1; j < lines.length; j += 1) {
+          if (!lines[j].startsWith('#')) {
+            nextUri = lines[j];
+            i = j;
+            break;
+          }
+        }
+        if (nextUri) {
+          variants.push({
+            url: resolve(nextUri),
+            bandwidth: bwMatch ? Number(bwMatch[1]) : 0,
+            resolution: resMatch ? resMatch[1] : '',
+          });
+        }
+      }
+      variants.sort((a, b) => b.bandwidth - a.bandwidth);
+      return {
+        isMaster: true,
+        encrypted,
+        encryptMethod,
+        variants,
+        bestVariant: variants[0] || null,
+        segments: [],
+      };
+    }
+
+    // Media playlist -> collect segment URLs
+    const segments = [];
+    for (const line of lines) {
+      if (line.startsWith('#')) continue;
+      segments.push(resolve(line));
+    }
+    return {
+      isMaster: false,
+      encrypted,
+      encryptMethod,
+      variants: [],
+      bestVariant: null,
+      segments,
+    };
+  }
+
+  function resolveDownloadInfo(doc, video) {
+    scanPerformanceMediaEntries();
+    const title = (typeof unifiedPlayer !== 'undefined' && unifiedPlayer.active)
+      ? unifiedPlayer.getTitleLabel()
+      : (activeHistoryTitle() || (doc && doc.title) || 'sub-stream-video');
+
+    const ytId = getYouTubeVideoId();
+    if (isYouTubeHost() && ytId) {
+      const watchUrl = `https://www.youtube.com/watch?v=${ytId}`;
+      return {
+        kind: 'youtube',
+        videoId: ytId,
+        url: watchUrl,
+        title,
+        fileName: sanitizeDownloadFilename(title, 'mp4'),
+        ytDlpCmd: `yt-dlp -f "bv*+ba/b" --merge-output-format mp4 "${watchUrl}"`,
+      };
+    }
+
+    const src = String((video && (video.currentSrc || video.src)) || '').trim();
+    const srcKind = classifyMediaUrl(src);
+    if (srcKind === 'direct') {
+      const extMatch = src.match(/\.(mp4|webm|m4v|mov)(?:$|\?|#)/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'mp4';
+      return {
+        kind: 'direct',
+        url: src,
+        title,
+        fileName: sanitizeDownloadFilename(title, ext),
+        ytDlpCmd: `yt-dlp "${src}"`,
+      };
+    }
+    if (srcKind === 'hls') {
+      return {
+        kind: 'hls',
+        url: src,
+        title,
+        fileName: sanitizeDownloadFilename(title, 'ts'),
+        ytDlpCmd: `yt-dlp "${src}"`,
+      };
+    }
+
+    // Fallback to sniffed streams (prefer latest HLS, then latest direct)
+    const bestHls = sniffedStreams.find((it) => it.kind === 'hls');
+    if (bestHls) {
+      return {
+        kind: 'hls',
+        url: bestHls.url,
+        title,
+        fileName: sanitizeDownloadFilename(title, 'ts'),
+        ytDlpCmd: `yt-dlp "${bestHls.url}"`,
+      };
+    }
+    const bestDirect = sniffedStreams.find((it) => it.kind === 'direct');
+    if (bestDirect) {
+      const extMatch = bestDirect.url.match(/\.(mp4|webm|m4v|mov)(?:$|\?|#)/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'mp4';
+      return {
+        kind: 'direct',
+        url: bestDirect.url,
+        title,
+        fileName: sanitizeDownloadFilename(title, ext),
+        ytDlpCmd: `yt-dlp "${bestDirect.url}"`,
+      };
+    }
+
+    const fallbackUrl = activeHistoryPageUrl() || (typeof location !== 'undefined' && location.href) || '';
+    return {
+      kind: 'unknown',
+      url: fallbackUrl,
+      title,
+      fileName: sanitizeDownloadFilename(title, 'mp4'),
+      ytDlpCmd: fallbackUrl ? `yt-dlp "${fallbackUrl}"` : '',
+    };
+  }
+
+  function triggerBlobDownload(blob, fileName) {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try { a.remove(); } catch (_) { /* ignore */ }
+        try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+      }, 1500);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function triggerDirectVideoDownload(url, fileName, onStatus) {
+    if (!url) return false;
+    if (typeof GM_download === 'function') {
+      try {
+        GM_download({
+          url,
+          name: fileName || 'video.mp4',
+          headers: { Referer: (typeof location !== 'undefined' && location.href) || '' },
+          onload: () => { if (typeof onStatus === 'function') onStatus('Download complete'); },
+          onerror: () => {
+            if (typeof onStatus === 'function') onStatus('Direct download blocked — opened link');
+            try { window.open(url, '_blank', 'noopener'); } catch (_) { /* ignore */ }
+          },
+        });
+        if (typeof onStatus === 'function') onStatus(`Downloading ${fileName}...`);
+        return true;
+      } catch (_) { /* fallback below */ }
+    }
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName || 'video.mp4';
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      a.remove();
+      if (typeof onStatus === 'function') onStatus('Opened direct download');
+      return true;
+    } catch (_) {
+      try { window.open(url, '_blank', 'noopener'); return true; } catch (__) { return false; }
+    }
+  }
+
+  function openYouTubeDownloader(videoId, provider = 'evdfrance') {
+    if (!videoId) return false;
+    if (provider === 'cobalt') {
+      const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      copyTextToClipboard(watchUrl);
+      try { window.open('https://cobalt.tools/', '_blank', 'noopener'); } catch (_) { /* ignore */ }
+      return true;
+    }
+    try {
+      window.open(`https://evdfrance.fr/convert/?id=${encodeURIComponent(videoId)}`, '_blank', 'noopener');
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function gmFetchTextSimple(url) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url,
+          headers: { Referer: (typeof location !== 'undefined' && location.href) || '' },
+          timeout: 15000,
+          onload: (res) => {
+            if (res.status >= 200 && res.status < 300) resolve(res.responseText || '');
+            else reject(new Error(`HTTP ${res.status}`));
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Request timed out')),
+        });
+        return;
+      }
+      reject(new Error('GM_xmlhttpRequest unavailable'));
+    });
+  }
+
+  function gmFetchArrayBufferSimple(url) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url,
+          responseType: 'arraybuffer',
+          headers: { Referer: (typeof location !== 'undefined' && location.href) || '' },
+          timeout: 20000,
+          onload: (res) => {
+            if (res.status >= 200 && res.status < 300 && res.response) resolve(res.response);
+            else reject(new Error(`HTTP ${res.status}`));
+          },
+          onerror: () => reject(new Error('Network error')),
+          ontimeout: () => reject(new Error('Segment timeout')),
+        });
+        return;
+      }
+      reject(new Error('GM_xmlhttpRequest unavailable'));
+    });
+  }
+
+  async function downloadHlsStream(m3u8Url, fileName, options = {}) {
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+    const isCancelled = typeof options.isCancelled === 'function' ? options.isCancelled : () => false;
+
+    onProgress({ phase: 'playlist', pct: 0, text: 'Reading HLS playlist...' });
+    let playlistUrl = m3u8Url;
+    let parsed = parseHlsPlaylist(await gmFetchTextSimple(playlistUrl), playlistUrl);
+    if (parsed.isMaster && parsed.bestVariant) {
+      playlistUrl = parsed.bestVariant.url;
+      const label = parsed.bestVariant.resolution || 'best';
+      onProgress({ phase: 'playlist', pct: 2, text: `Selected ${label} variant...` });
+      parsed = parseHlsPlaylist(await gmFetchTextSimple(playlistUrl), playlistUrl);
+    }
+    if (parsed.encrypted) {
+      throw new Error(`Stream encrypted (${parsed.encryptMethod}). Use Copy .m3u8 / yt-dlp instead.`);
+    }
+    const segs = parsed.segments;
+    if (!segs.length) throw new Error('No HLS segments found.');
+
+    const chunks = new Array(segs.length);
+    let nextIdx = 0;
+    let doneCount = 0;
+    let totalBytes = 0;
+    let warnedLarge = false;
+
+    const worker = async () => {
+      while (!isCancelled()) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= segs.length) return;
+        const buf = await gmFetchArrayBufferSimple(segs[idx]);
+        chunks[idx] = buf;
+        doneCount += 1;
+        totalBytes += buf.byteLength || 0;
+        const pct = Math.round((doneCount / segs.length) * 100);
+        const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+        const warn = !warnedLarge && isTouchMobileDevice() && totalBytes > HLS_MOBILE_WARN_BYTES;
+        if (warn) warnedLarge = true;
+        onProgress({
+          phase: 'downloading',
+          pct,
+          bytes: totalBytes,
+          text: `${pct}% (${doneCount}/${segs.length}) · ${mb} MB${warn ? ' · Large file' : ''}`,
+        });
+      }
+    };
+
+    const workers = [worker(), worker(), worker()];
+    await Promise.all(workers);
+    if (isCancelled()) throw new Error('Download cancelled');
+
+    onProgress({ phase: 'saving', pct: 100, bytes: totalBytes, text: 'Saving .ts file...' });
+    const blob = new Blob(chunks, { type: 'video/mp2t' });
+    triggerBlobDownload(blob, fileName || 'video.ts');
+    return { ok: true, bytes: totalBytes, segments: segs.length };
+  }
+
+  function exportCurrentSubtitlesAsSrt() {
+    const cues = overlayState && Array.isArray(overlayState.cues) ? overlayState.cues : [];
+    if (!cues.length) return false;
+    const delayMs = overlayState.settings ? Number(overlayState.settings.delayMs) || 0 : 0;
+    const srt = exportCuesToSrt(cues, delayMs);
+    if (!srt) return false;
+    const title = (typeof unifiedPlayer !== 'undefined' && unifiedPlayer.active)
+      ? unifiedPlayer.getTitleLabel()
+      : (activeHistoryTitle() || 'subtitles');
+    const blob = new Blob([srt], { type: 'text/plain;charset=utf-8' });
+    return triggerBlobDownload(blob, sanitizeDownloadFilename(title, 'srt'));
+  }
+
+  installPassiveMediaSniffer();
+
   const unifiedPlayer = {
     active: false,
     video: null,
@@ -4146,6 +5337,9 @@
     seeking: false,
     screenOrientation: 'landscape',
     brightness: 1.0,
+    videoZoom: DEFAULT_ZOOM,
+    videoPanX: 0,
+    videoPanY: 0,
     requestedFs: false,
     enteredFsAt: 0,
     hadFullscreen: false,
@@ -4191,11 +5385,13 @@
       const doc = video.ownerDocument || document;
       this.doc = doc;
       this.video = video;
-      this.screenOrientation = 'landscape';
       this.settings = loadSettings();
       if (options.settings && typeof options.settings === 'object') {
         this.settings = sanitizeSettings({ ...this.settings, ...options.settings });
       }
+      this.screenOrientation = SCREEN_ORIENTATIONS.has(this.settings.preferredOrientation)
+        ? this.settings.preferredOrientation
+        : 'landscape';
       if (typeof options.titleHint === 'string' && options.titleHint.trim()) {
         this.titleHint = options.titleHint.trim();
       } else if (overlayState.pageQueryHint) {
@@ -4221,6 +5417,9 @@
       this.searchPendingSeries = null;
       this.seeking = false;
       this.brightness = 1.0;
+      this.videoZoom = DEFAULT_ZOOM;
+      this.videoPanX = 0;
+      this.videoPanY = 0;
       this.fromAutoFs = Boolean(options.fromAutoFs);
       this.requestedFs = false;
       this.hadFullscreen = Boolean(getFullscreenElement(doc));
@@ -4271,8 +5470,30 @@
       this.applyVideoFit();
       this.applyVolumeBoost(this.settings.volumeBoost, true);
 
+      // Pull cross-device resume/history on non-YouTube video open if due
+      if (!isYouTubeHost()) {
+        const cfg = loadSyncConfig();
+        if (cfg.provider !== 'none' && cfg.autoSync && (Date.now() - (cfg.lastSyncAt || 0) > 30000)) {
+          runCloudSyncNow({ reason: 'player-enter' }).then((res) => {
+            if (res && res.ok && this.active && this.video) {
+              const syncedT = loadResumeTime();
+              if (syncedT >= 15 && (Number(this.video.currentTime) || 0) < 10 && (!this.resumeOfferTime || syncedT > this.resumeOfferTime)) {
+                this.resumeOfferTime = syncedT;
+                this.renderUi();
+              }
+            }
+          }).catch(() => {});
+        }
+      }
+
+      // Auto-seek if user navigated here via a History "Resume" click, otherwise offer 1-tap Resume pill
+      const appliedPending = applyPendingResumeToVideo(video, (t) => {
+        this.resumeOfferTime = 0;
+        this.showToast(`Resumed ${formatClockTime(t)}`);
+      });
+
       // Offer 1-tap Resume when reopening a movie/episode mid-way (skipped on YouTube)
-      const savedT = loadResumeTime();
+      const savedT = !appliedPending ? loadResumeTime() : 0;
       const curT = Number(video.currentTime) || 0;
       if (savedT >= 15 && curT < 10) {
         this.resumeOfferTime = savedT;
@@ -4339,7 +5560,11 @@
     },
 
     tryLockLandscape() {
-      this.lockScreenOrientation('landscape', { silent: true });
+      if (this.screenOrientation === 'auto') {
+        this.applyOrientationLayout('auto');
+        return;
+      }
+      this.lockScreenOrientation(this.screenOrientation === 'portrait' ? 'portrait' : 'landscape', { silent: true });
     },
 
     tryUnlockOrientation() {
@@ -4386,6 +5611,7 @@
       if (this.ui && this.ui.stOrientButtons) {
         for (const btn of this.ui.stOrientButtons) btn.classList.toggle('active', btn.dataset.orient === next);
       }
+      this.applyVideoTransform();
       // Font / clearance depend on force-* classes — refresh live cue box.
       if (this.lastSubText) this.renderSubtitle(this.lastSubText, this.lastSubDir || 'auto');
     },
@@ -4395,6 +5621,11 @@
       this.screenOrientation = next;
       // Always apply CSS layout fallback (works even when OS orientation.lock is blocked).
       this.applyOrientationLayout(next);
+      if (next === 'auto') {
+        this.tryUnlockOrientation();
+        if (!options.silent) this.showToast('Orient: Auto');
+        return true;
+      }
       try {
         if (window.screen && window.screen.orientation && typeof window.screen.orientation.lock === 'function') {
           const p = window.screen.orientation.lock(next);
@@ -4415,7 +5646,9 @@
     },
 
     toggleScreenOrientation() {
-      const next = this.screenOrientation === 'portrait' ? 'landscape' : 'portrait';
+      const next = this.screenOrientation === 'portrait'
+        ? 'landscape'
+        : (this.screenOrientation === 'auto' ? (this.isPortraitViewport() ? 'landscape' : 'portrait') : 'portrait');
       this.lockScreenOrientation(next);
     },
 
@@ -4566,8 +5799,9 @@
 
         .ss-up-bottom {
           position: absolute; bottom: 0; left: 0; right: 0; z-index: 4;
-          display: flex; flex-direction: column; gap: 4px;
-          padding: 22px max(16px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+          display: flex; flex-direction: column; gap: 2px;
+          touch-action: none;
+          padding: 18px max(16px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
           background: linear-gradient(0deg, rgba(2, 6, 5, 0.90) 0%, rgba(2, 6, 5, 0.44) 58%, rgba(2, 6, 5, 0) 100%);
           transition: opacity 200ms ease, transform 200ms ease;
         }
@@ -4577,7 +5811,7 @@
           display: flex; align-items: center; width: 100%;
         }
         .ss-up-seek-wrap {
-          position: relative; flex: 1 1 auto; min-width: 0; height: 20px;
+          position: relative; flex: 1 1 auto; min-width: 0; height: 30px;
           display: flex; align-items: center; cursor: pointer; touch-action: none;
         }
         .ss-up-seek-track {
@@ -4900,6 +6134,29 @@
           font-size: 11.5px; color: rgba(255, 255, 255, 0.86);
           overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
+        .ss-up-hist-list {
+          display: flex; flex-direction: column; gap: 6px;
+          max-height: 220px; overflow-y: auto; overscroll-behavior: contain;
+        }
+        .ss-up-hist-card {
+          display: flex; flex-direction: column; gap: 5px;
+          padding: 8px 9px; border-radius: 10px;
+          background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.09);
+        }
+        .ss-up-hist-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+        .ss-up-hist-title {
+          font-size: 12px; font-weight: 700; color: var(--text); line-height: 1.25;
+          word-break: break-word; flex: 1 1 auto; min-width: 0;
+        }
+        .ss-up-hist-meta {
+          font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+        }
+        .ss-up-hist-bar {
+          width: 100%; height: 3px; border-radius: 999px;
+          background: rgba(255, 255, 255, 0.14); overflow: hidden;
+        }
+        .ss-up-hist-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+        .ss-up-hist-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
         .ss-up-cc-input {
           all: unset; flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 10px;
           border-radius: 9px; background: rgba(2, 6, 5, 0.92); border: 1px solid var(--stroke);
@@ -4949,6 +6206,8 @@
       const toast = el('div', { className: 'ss-up-toast' }, [toastLabel, toastBar]);
 
       const titleSpan = el('span', { className: 'ss-up-title', text: this.getTitleLabel() });
+      const zoomChipBtn = el('button', { type: 'button', className: 'ss-up-chip-btn active', hidden: true, title: 'Reset Zoom (Z)', text: '1.00× · Reset' });
+      const dlBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Download Video (G)', 'aria-label': 'Download Video' }, [createSvgIcon(doc, 'download', 17)]);
       const lockBtn = el('button', { type: 'button', className: 'ss-up-icon-btn', title: 'Lock controls' }, [createSvgIcon(doc, 'lock', 17)]);
       const exitBtn = el('button', { type: 'button', className: 'ss-up-icon-btn danger', title: 'Exit Unified Player' }, [createSvgIcon(doc, 'close', 18)]);
 
@@ -4957,7 +6216,7 @@
           el('span', { className: 'ss-up-brand', text: 'SUB STREAM' }),
           titleSpan,
         ]),
-        el('div', { className: 'ss-up-top-acts' }, [lockBtn, exitBtn]),
+        el('div', { className: 'ss-up-top-acts' }, [zoomChipBtn, dlBtn, lockBtn, exitBtn]),
       ]);
 
       const seekBuf = el('div', { className: 'ss-up-seek-buf' });
@@ -5032,7 +6291,7 @@
       const speedBtn = el('button', {
         type: 'button',
         className: 'ss-up-dock-btn ss-up-pill-btn ss-up-speed-btn',
-        title: 'Playback speed',
+        title: 'Playback speed (D)',
         'aria-label': 'Playback speed',
       }, [speedVal]);
 
@@ -5051,10 +6310,17 @@
         'aria-label': 'Stream Statistics',
       }, [createSvgIcon(doc, 'stats', 19)]);
 
+      const historyBtn = el('button', {
+        type: 'button',
+        className: 'ss-up-dock-btn',
+        title: 'Watch History (H)',
+        'aria-label': 'Watch History',
+      }, [createSvgIcon(doc, 'history', 19)]);
+
       const settingsBtn = el('button', {
         type: 'button',
         className: 'ss-up-dock-btn',
-        title: 'Settings',
+        title: 'Settings (S)',
         'aria-label': 'Player Settings',
       }, [createSvgIcon(doc, 'sliders', 20)]);
 
@@ -5067,7 +6333,7 @@
 
       // Standard full-width player layout (v2.5.0+):
       // Left: Play | Skip Back | Skip Fwd | Prev/Next Cue | Volume | Time
-      // Right: CC | Speed | Resolution | Stats | Settings | Fullscreen
+      // Right: CC (C) | Speed (D) | Resolution (Q) | Stats (I) | History (H) | Settings (S) | Fullscreen (F)
       const barLeft = el('div', { className: 'ss-up-bar-left' }, [
         playBtn,
         backBtn,
@@ -5082,6 +6348,7 @@
         speedBtn,
         resBtn,
         statsBtn,
+        historyBtn,
         settingsBtn,
         fsBtn,
       ]);
@@ -5213,6 +6480,10 @@
         { label: 'Cover', fit: 'cover' },
         { label: 'Fill', fit: 'fill' },
       ].map((f) => el('button', { type: 'button', dataset: { fit: f.fit }, text: f.label }));
+      const stZoomDown = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:28px;padding:0 10px;', title: 'Zoom Out (-)', text: '−' });
+      const stZoomVal = el('span', { className: 'ss-up-cc-val', style: 'min-width:44px;text-align:center;', text: '1.00×' });
+      const stZoomUp = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:28px;padding:0 10px;', title: 'Zoom In (+)', text: '+' });
+      const stZoomReset = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:28px;padding:0 8px;font-size:11px;', title: 'Reset Zoom (Z)', text: 'Reset' });
       const stSpeedButtons = [0.75, 1, 1.25, 1.5, 2].map((r) => el('button', {
         type: 'button',
         className: 'ss-up-chip-btn',
@@ -5234,6 +6505,7 @@
         { label: 'Off', takeover: 'off' },
       ].map((t) => el('button', { type: 'button', dataset: { takeover: t.takeover }, text: t.label }));
       const stOrientButtons = [
+        { label: 'Auto', orient: 'auto' },
         { label: 'Landscape', orient: 'landscape' },
         { label: 'Portrait', orient: 'portrait' },
       ].map((o) => el('button', { type: 'button', dataset: { orient: o.orient }, text: o.label }));
@@ -5318,6 +6590,10 @@
           el('div', { className: 'ss-up-seg', style: 'width:196px;' }, stFitButtons),
         ]),
         el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Zoom' }),
+          el('div', { style: 'display:flex;align-items:center;gap:6px;' }, [stZoomDown, stZoomVal, stZoomUp, stZoomReset]),
+        ]),
+        el('div', { className: 'ss-up-cc-row' }, [
           el('span', { className: 'ss-up-cc-lbl', text: 'Volume Boost' }),
           el('div', { className: 'ss-up-seg', style: 'width:196px;' }, stBoostButtons),
         ]),
@@ -5327,7 +6603,7 @@
         ]),
         el('div', { className: 'ss-up-cc-row' }, [
           el('span', { className: 'ss-up-cc-lbl', text: 'Orientation' }),
-          el('div', { className: 'ss-up-seg two', style: 'width:168px;', role: 'group', 'aria-label': 'Screen orientation' }, stOrientButtons),
+          el('div', { className: 'ss-up-seg', style: 'width:196px;', role: 'group', 'aria-label': 'Screen orientation' }, stOrientButtons),
         ]),
       ]);
 
@@ -5349,9 +6625,15 @@
           el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'Space' }), 'Play']),
           el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'J/L' }), 'Skip']),
           el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'C' }), 'Subs']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'D' }), 'Speed']),
           el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'Q' }), 'Quality']),
           el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'I' }), 'Stats']),
-          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: '</>' }), 'Speed']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'H' }), 'History']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'G' }), 'Download']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'S' }), 'Settings']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: '+/-' }), 'Zoom']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: 'Z' }), 'Reset']),
+          el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: '</>' }), 'Rate']),
           el('span', { className: 'ss-up-kbd' }, [el('kbd', { text: '0-9' }), 'Jump']),
         ]),
       ]);
@@ -5377,6 +6659,50 @@
         ]),
       ]);
 
+      const fsHistSyncBadge = el('span', { className: 'ss-up-cc-lbl', text: 'Local Only' });
+      const fsHistSyncBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:26px;padding:0 10px;font-size:11px;', text: 'Sync Now' });
+      const fsHistInput = el('input', {
+        type: 'search',
+        className: 'ss-up-cc-input',
+        placeholder: 'Filter watched videos...',
+        'aria-label': 'Filter fullscreen watch history',
+      });
+      const fsHistEmpty = el('span', { className: 'ss-up-cc-lbl', text: 'No non-YouTube history yet.' });
+      const fsHistList = el('div', { className: 'ss-up-hist-list' });
+      const historySection = el('div', { className: 'ss-up-section', hidden: true }, [
+        el('div', { className: 'ss-up-cc-row' }, [
+          fsHistSyncBadge,
+          fsHistSyncBtn,
+        ]),
+        fsHistInput,
+        fsHistEmpty,
+        fsHistList,
+      ]);
+
+      const dlKindBadge = el('span', { className: 'ss-up-cc-val', text: 'Detecting...' });
+      const dlFileName = el('span', { className: 'ss-up-stats-hash', text: '—' });
+      const dlPrimaryBtn = el('button', { type: 'button', className: 'ss-up-chip-btn active', style: 'height:34px;flex:1 1 0%;min-width:0;padding:0 8px;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;', text: 'Download Video' });
+      const dlAltBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:34px;flex:1 1 0%;min-width:0;padding:0 8px;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;', hidden: true, text: 'Cobalt' });
+      const dlCopyUrlBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:30px;flex:1 1 0%;min-width:0;padding:0 8px;font-size:11.5px;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;', text: 'Copy Stream URL' });
+      const dlCopyCmdBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:30px;flex:1 1 0%;min-width:0;padding:0 8px;font-size:11.5px;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;', text: 'Copy yt-dlp' });
+      const dlSrtBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:30px;width:100%;min-width:0;padding:0 8px;font-size:11.5px;box-sizing:border-box;', text: 'Download Synced .srt' });
+      const dlProgFill = el('div', { className: 'ss-up-hist-fill', style: 'width:0%;' });
+      const dlProgBar = el('div', { className: 'ss-up-hist-bar', hidden: true }, [dlProgFill]);
+      const dlStatusText = el('span', { className: 'ss-up-cc-lbl', text: '' });
+      const dlCancelBtn = el('button', { type: 'button', className: 'ss-up-chip-btn', style: 'height:26px;padding:0 10px;font-size:11px;', hidden: true, text: 'Cancel' });
+      const downloadSection = el('div', { className: 'ss-up-section', hidden: true }, [
+        el('div', { className: 'ss-up-cc-row' }, [
+          el('span', { className: 'ss-up-cc-lbl', text: 'Source' }),
+          dlKindBadge,
+        ]),
+        el('div', { className: 'ss-up-stats-hash-row' }, [dlFileName]),
+        el('div', { style: 'display:flex;gap:8px;width:100%;min-width:0;' }, [dlPrimaryBtn, dlAltBtn]),
+        dlProgBar,
+        el('div', { className: 'ss-up-cc-row' }, [dlStatusText, dlCancelBtn]),
+        el('div', { style: 'display:flex;gap:8px;width:100%;min-width:0;' }, [dlCopyUrlBtn, dlCopyCmdBtn]),
+        dlSrtBtn,
+      ]);
+
       const settingsSection = el('div', { className: 'ss-up-section', hidden: true }, [
         el('div', { className: 'ss-up-seg', role: 'tablist', 'aria-label': 'Settings sections' }, stTabButtons),
         stTabCaptions,
@@ -5393,6 +6719,8 @@
         qualitySection,
         speedSection,
         statsSection,
+        historySection,
+        downloadSection,
         settingsSection,
       ]);
 
@@ -5407,6 +6735,13 @@
         unlockBtn,
         ccPanel,
       ]);
+
+      // Apply orientation classes before mounting to DOM to prevent a brief portrait flicker on fullscreen enter
+      const initOrient = SCREEN_ORIENTATIONS.has(this.screenOrientation) ? this.screenOrientation : 'landscape';
+      const initPortraitVp = this.isPortraitViewport();
+      shell.classList.toggle('force-landscape', initOrient === 'landscape' && initPortraitVp);
+      shell.classList.toggle('force-portrait', initOrient === 'portrait' && !initPortraitVp);
+      shell.classList.toggle('portrait-ui', initOrient === 'portrait' || (initOrient === 'auto' && initPortraitVp));
 
       shadow.appendChild(styleEl);
       shadow.appendChild(shell);
@@ -5426,6 +6761,8 @@
         toastFill,
         topBar,
         titleSpan,
+        zoomChipBtn,
+        dlBtn,
         resBtn,
         resVal,
         speedBtn,
@@ -5434,6 +6771,7 @@
         ccBtn,
         ccState,
         statsBtn,
+        historyBtn,
         settingsBtn,
         exitBtn,
         bottomBar,
@@ -5486,6 +6824,25 @@
         statsSrcVal,
         statsCopyBtn,
         lastStatsPollAt: 0,
+        historySection,
+        fsHistSyncBadge,
+        fsHistSyncBtn,
+        fsHistInput,
+        fsHistEmpty,
+        fsHistList,
+        lastFsHistSig: '',
+        downloadSection,
+        dlKindBadge,
+        dlFileName,
+        dlPrimaryBtn,
+        dlAltBtn,
+        dlCopyUrlBtn,
+        dlCopyCmdBtn,
+        dlSrtBtn,
+        dlProgBar,
+        dlProgFill,
+        dlStatusText,
+        dlCancelBtn,
         stSpeedList,
         settingsSection,
         stTabButtons,
@@ -5507,6 +6864,10 @@
         stPosButtons,
         stBackdropButtons,
         stFitButtons,
+        stZoomDown,
+        stZoomVal,
+        stZoomUp,
+        stZoomReset,
         stSpeedButtons,
         stBoostButtons,
         stGestureButtons,
@@ -5586,6 +6947,71 @@
       this.applyVideoFit();
     },
 
+    applyVideoTransform() {
+      const v = this.video;
+      if (!v || !v.style) return;
+      const scale = clamp(this.videoZoom, MIN_ZOOM, MAX_ZOOM, DEFAULT_ZOOM);
+      let panX = Number(this.videoPanX) || 0;
+      let panY = Number(this.videoPanY) || 0;
+      if (scale <= 1.001) {
+        panX = 0;
+        panY = 0;
+      } else {
+        const shell = this.ui && this.ui.shell;
+        let rect = { width: 0, height: 0 };
+        try { rect = shell && shell.getBoundingClientRect ? shell.getBoundingClientRect() : rect; } catch (_) { /* ignore */ }
+        const forceLand = Boolean(shell && shell.classList.contains('force-landscape'));
+        const forcePort = Boolean(shell && shell.classList.contains('force-portrait'));
+        const stageW = Math.max(240, (forceLand || forcePort ? rect.height : rect.width) || (window && window.innerWidth) || 640);
+        const stageH = Math.max(180, (forceLand || forcePort ? rect.width : rect.height) || (window && window.innerHeight) || 360);
+        const maxPanX = Math.max(0, (stageW * (scale - 1)) / 2);
+        const maxPanY = Math.max(0, (stageH * (scale - 1)) / 2);
+        panX = clamp(panX, -maxPanX, maxPanX, 0);
+        panY = clamp(panY, -maxPanY, maxPanY, 0);
+      }
+      this.videoZoom = scale;
+      this.videoPanX = panX;
+      this.videoPanY = panY;
+      try {
+        v.style.setProperty('transform-origin', 'center center', 'important');
+        if (Math.abs(scale - 1) < 0.005 && Math.abs(panX) < 0.5 && Math.abs(panY) < 0.5) {
+          v.style.setProperty('transform', 'none', 'important');
+        } else {
+          v.style.setProperty(
+            'transform',
+            `translate3d(${panX.toFixed(1)}px, ${panY.toFixed(1)}px, 0) scale(${scale.toFixed(3)})`,
+            'important'
+          );
+        }
+      } catch (_) { /* ignore */ }
+    },
+
+    setVideoZoom(nextZoom, nextPanX = this.videoPanX, nextPanY = this.videoPanY, options = {}) {
+      let target = clamp(nextZoom, MIN_ZOOM, MAX_ZOOM, DEFAULT_ZOOM);
+      if (!options.noSnap && Math.abs(target - 1) <= 0.04) {
+        target = DEFAULT_ZOOM;
+        nextPanX = 0;
+        nextPanY = 0;
+      }
+      this.videoZoom = target;
+      this.videoPanX = target <= 1.001 ? 0 : (Number(nextPanX) || 0);
+      this.videoPanY = target <= 1.001 ? 0 : (Number(nextPanY) || 0);
+      this.applyVideoTransform();
+      if (this.ui) {
+        const zStr = `${this.videoZoom.toFixed(2)}×`;
+        if (this.ui.stZoomVal) this.ui.stZoomVal.textContent = zStr;
+        if (this.ui.zoomChipBtn) {
+          const isZoomed = Math.abs(this.videoZoom - 1) > 0.02;
+          this.ui.zoomChipBtn.hidden = !isZoomed;
+          if (isZoomed) this.ui.zoomChipBtn.textContent = `${zStr} · Reset`;
+        }
+      }
+      if (!options.silent) {
+        this.showToast(Math.abs(this.videoZoom - 1) <= 0.02 ? 'Zoom 1.00×' : `Zoom ${this.videoZoom.toFixed(2)}×`);
+      }
+      return this.videoZoom;
+    },
+
     applyVideoFit() {
       if (!this.video || !this.video.style) return;
       const fit = PLAYER_FITS.has(this.settings.playerFit) ? this.settings.playerFit : 'contain';
@@ -5597,6 +7023,7 @@
           this.video.style.setProperty('position', 'static', 'important');
         }
       } catch (_) { /* ignore */ }
+      this.applyVideoTransform();
     },
 
     applyVolumeBoost(gainVal, silent = false) {
@@ -5876,8 +7303,15 @@
         this.resumeTimer = null;
       }
       if (this.video) {
-        saveResumeTime(this.video.currentTime, this.video.duration);
+        saveResumeTime(this.video.currentTime, this.video.duration, activeHistoryPageUrl(), {
+          title: this.getTitleLabel() || activeHistoryTitle(),
+          subtitleName: IS_TOP ? topController.fileName : '',
+        });
+        if (!isYouTubeHost()) scheduleAutoSyncPush(600);
       }
+      this.videoZoom = DEFAULT_ZOOM;
+      this.videoPanX = 0;
+      this.videoPanY = 0;
       this.ytDomMirrorActive = false;
       this.resumeOfferTime = 0;
       while (this.cleanupList.length) {
@@ -6185,10 +7619,13 @@
         this.syncQualityUi(this.ccOpen && this.panelTab === 'quality');
       }
 
-      // Throttled Auto-Resume bookmark save (non-YouTube, every 5s)
-      if (!isYouTubeHost() && dur >= 90 && now - this.lastResumeSaveAt >= 5000) {
+      // Throttled Auto-Resume & Watch History bookmark save (non-YouTube, every 5s)
+      if (!isYouTubeHost() && dur >= 30 && now - this.lastResumeSaveAt >= 5000) {
         this.lastResumeSaveAt = now;
-        saveResumeTime(cur, dur);
+        saveResumeTime(cur, dur, activeHistoryPageUrl(), {
+          title: this.getTitleLabel() || activeHistoryTitle(),
+          subtitleName: IS_TOP ? topController.fileName : '',
+        });
       }
 
       // YouTube SPA video transition check (autoplay / playlist next)
@@ -6221,6 +7658,142 @@
       u.statsCol3Sub.textContent = stats.bufferAheadText;
       u.statsSrcLbl.textContent = stats.sourceLabel;
       u.statsSrcVal.textContent = stats.sourceValue;
+    },
+
+    syncHistoryUi(forceRebuild = false) {
+      const u = this.ui;
+      if (!u || !u.historySection) return;
+      const cfg = loadSyncConfig();
+      if (cfg.provider === 'none') {
+        u.fsHistSyncBadge.textContent = 'Sync: Local Only';
+      } else if (cfg.lastSyncStatus === 'Error') {
+        u.fsHistSyncBadge.textContent = 'Sync Error';
+      } else if (cfg.lastSyncStatus === 'Syncing...') {
+        u.fsHistSyncBadge.textContent = 'Syncing...';
+      } else if (cfg.lastSyncAt > 0) {
+        u.fsHistSyncBadge.textContent = `Synced · ${formatRelativeTime(cfg.lastSyncAt)}`;
+      } else {
+        u.fsHistSyncBadge.textContent = 'Ready to Sync';
+      }
+
+      const q = u.fsHistInput ? u.fsHistInput.value : '';
+      const list = getSortedHistoryList(q);
+      u.fsHistEmpty.hidden = list.length > 0;
+      const sig = list.map((it) => `${it.url}@${it.currentTime}:${it.updatedAt}`).join('|');
+      if (!forceRebuild && sig === u.lastFsHistSig) return;
+      u.lastFsHistSig = sig;
+      u.fsHistList.textContent = '';
+
+      const doc = u.doc || document;
+      for (const item of list) {
+        const pct = item.duration > 0 ? clamp((item.currentTime / item.duration) * 100, 0, 100, 0) : 0;
+        const delBtn = createUiEl(doc, 'button', {
+          type: 'button',
+          className: 'ss-up-chip-btn',
+          style: 'height:22px;padding:0 7px;font-size:11px;flex:0 0 auto;',
+          title: 'Remove from history',
+          text: '✕',
+        });
+        const resumeBtn = createUiEl(doc, 'button', {
+          type: 'button',
+          className: 'ss-up-chip-btn active',
+          style: 'height:24px;padding:0 9px;font-size:11px;',
+          text: item.currentTime >= 15 ? `Resume ${formatClockTime(item.currentTime)}` : 'Open',
+        });
+        const metaParts = [item.host || 'web', formatRelativeTime(item.updatedAt), `${formatClockTime(item.currentTime)} / ${formatClockTime(item.duration)}`];
+        if (item.subtitleName) metaParts.push(item.subtitleName);
+        const card = createUiEl(doc, 'div', { className: 'ss-up-hist-card', dataset: { fsHistUrl: item.url } }, [
+          createUiEl(doc, 'div', { className: 'ss-up-hist-head' }, [
+            createUiEl(doc, 'span', { className: 'ss-up-hist-title', text: item.title }),
+            delBtn,
+          ]),
+          createUiEl(doc, 'span', { className: 'ss-up-hist-meta', text: metaParts.join(' · ') }),
+          createUiEl(doc, 'div', { className: 'ss-up-hist-bar' }, [
+            createUiEl(doc, 'div', { className: 'ss-up-hist-fill', style: `width:${pct.toFixed(1)}%;` }),
+          ]),
+          createUiEl(doc, 'div', { className: 'ss-up-hist-foot' }, [
+            createUiEl(doc, 'span', { className: 'ss-up-hist-meta', text: `${Math.round(pct)}%` }),
+            resumeBtn,
+          ]),
+        ]);
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          deleteHistoryEntry(item.url);
+          card.remove();
+          const remaining = getSortedHistoryList(u.fsHistInput ? u.fsHistInput.value : '');
+          u.lastFsHistSig = remaining.map((it) => `${it.url}@${it.currentTime}:${it.updatedAt}`).join('|');
+          u.fsHistEmpty.hidden = remaining.length > 0;
+        });
+        resumeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          resumeHistoryItem(item);
+        });
+        u.fsHistList.appendChild(card);
+      }
+    },
+
+    syncDownloadUi() {
+      const u = this.ui;
+      const v = this.video;
+      if (!u || !u.downloadSection) return;
+      const info = resolveDownloadInfo(u.doc, v);
+      this.currentDownloadInfo = info;
+      u.dlFileName.textContent = info.fileName;
+      if (info.kind === 'youtube') {
+        u.dlKindBadge.textContent = 'YouTube · HD/4K';
+        u.dlPrimaryBtn.textContent = 'Download (evdfrance)';
+        u.dlPrimaryBtn.disabled = false;
+        u.dlAltBtn.textContent = 'Open in Cobalt';
+        u.dlAltBtn.hidden = false;
+        u.dlCopyUrlBtn.textContent = 'Copy Video URL';
+      } else if (info.kind === 'direct') {
+        u.dlKindBadge.textContent = 'Direct Video';
+        u.dlPrimaryBtn.textContent = 'Download MP4';
+        u.dlPrimaryBtn.disabled = false;
+        u.dlAltBtn.hidden = true;
+        u.dlCopyUrlBtn.textContent = 'Copy MP4 URL';
+      } else if (info.kind === 'hls') {
+        u.dlKindBadge.textContent = 'HLS Stream (.m3u8)';
+        u.dlPrimaryBtn.textContent = 'Download HLS (.ts)';
+        u.dlPrimaryBtn.disabled = Boolean(this.hlsDlActive);
+        u.dlAltBtn.textContent = 'Open .m3u8';
+        u.dlAltBtn.hidden = false;
+        u.dlCopyUrlBtn.textContent = 'Copy .m3u8';
+      } else {
+        u.dlKindBadge.textContent = 'No Direct URL';
+        u.dlPrimaryBtn.textContent = 'No Direct Stream';
+        u.dlPrimaryBtn.disabled = true;
+        u.dlAltBtn.hidden = true;
+        u.dlCopyUrlBtn.textContent = 'Copy Page URL';
+      }
+      u.dlCopyCmdBtn.disabled = !info.ytDlpCmd;
+      const hasCues = Boolean(overlayState && Array.isArray(overlayState.cues) && overlayState.cues.length);
+      u.dlSrtBtn.disabled = !hasCues;
+      u.dlSrtBtn.textContent = hasCues ? `Download Synced .srt (${overlayState.cues.length} cues)` : 'Download .srt (No sub loaded)';
+      u.dlProgBar.hidden = !this.hlsDlActive;
+      u.dlCancelBtn.hidden = !this.hlsDlActive;
+    },
+
+    togglePanelTab(tab) {
+      if (this.ccOpen && this.panelTab === tab) {
+        this.ccOpen = false;
+      } else {
+        this.panelTab = tab;
+        this.ccOpen = true;
+        if (tab === 'stats') this.syncStatsUi();
+        else if (tab === 'download') this.syncDownloadUi();
+        else if (tab === 'history') {
+          const cfg = loadSyncConfig();
+          if (cfg.provider !== 'none' && cfg.autoSync && (Date.now() - (cfg.lastSyncAt || 0) > 15000)) {
+            runCloudSyncNow({ reason: 'fs-history' }).then(() => {
+              if (this.active && this.ccOpen && this.panelTab === 'history') this.syncHistoryUi(true);
+            }).catch(() => {});
+          }
+          this.syncHistoryUi(true);
+        }
+      }
+      this.showHud(true);
+      this.renderUi();
     },
 
     syncQualityUi(includePanel) {
@@ -6315,6 +7888,8 @@
       u.resBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'quality');
       u.speedBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'speed');
       u.statsBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'stats');
+      if (u.historyBtn) u.historyBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'history');
+      if (u.dlBtn) u.dlBtn.classList.toggle('active', this.ccOpen && this.panelTab === 'download');
 
       u.topBar.classList.toggle('hidden-hud', !this.hudVisible || this.locked);
       u.bottomBar.classList.toggle('hidden-hud', !this.hudVisible || this.locked);
@@ -6331,7 +7906,11 @@
           ? 'Resolution'
           : (this.panelTab === 'speed'
             ? 'Playback Speed'
-            : (this.panelTab === 'stats' ? 'Statistics' : 'Subtitles')));
+            : (this.panelTab === 'stats'
+              ? 'Statistics'
+              : (this.panelTab === 'history'
+                ? 'Watch History'
+                : (this.panelTab === 'download' ? 'Download' : 'Subtitles')))));
       if (this.panelTab === 'quality') {
         u.panelBadge.textContent = u.stQualitySource.textContent || 'Stream';
         u.panelBadge.hidden = false;
@@ -6347,8 +7926,12 @@
       u.qualitySection.hidden = this.panelTab !== 'quality';
       u.speedSection.hidden = this.panelTab !== 'speed';
       u.statsSection.hidden = this.panelTab !== 'stats';
+      if (u.historySection) u.historySection.hidden = this.panelTab !== 'history';
+      if (u.downloadSection) u.downloadSection.hidden = this.panelTab !== 'download';
       u.settingsSection.hidden = this.panelTab !== 'settings';
       if (this.ccOpen && this.panelTab === 'stats') this.syncStatsUi();
+      else if (this.ccOpen && this.panelTab === 'history') this.syncHistoryUi();
+      else if (this.ccOpen && this.panelTab === 'download') this.syncDownloadUi();
       const activeStTab = this.settingsTab || 'captions';
       for (const tb of u.stTabButtons) {
         tb.classList.toggle('active', tb.dataset.settingsTab === activeStTab);
@@ -6485,6 +8068,13 @@
       for (const btn of u.stFitButtons) {
         btn.classList.toggle('active', btn.dataset.fit === fit);
       }
+      const zoomStr = `${clamp(this.videoZoom, MIN_ZOOM, MAX_ZOOM, DEFAULT_ZOOM).toFixed(2)}×`;
+      if (u.stZoomVal) u.stZoomVal.textContent = zoomStr;
+      if (u.zoomChipBtn) {
+        const isZoomed = Math.abs((Number(this.videoZoom) || 1) - 1) > 0.02;
+        u.zoomChipBtn.hidden = !isZoomed;
+        if (isZoomed) u.zoomChipBtn.textContent = `${zoomStr} · Reset`;
+      }
       const curSpeed = Number(this.settings.playerSpeed) || 1;
       for (const btn of u.stSpeedList.querySelectorAll('[data-rate]')) {
         btn.classList.toggle('active', Math.abs(Number(btn.dataset.rate) - curSpeed) < 0.01);
@@ -6526,7 +8116,7 @@
         u.fwdBtn.setAttribute('aria-label', `Seek forward ${seekStep}s`);
       }
       if (u.stOrientButtons) {
-        const curOrient = this.screenOrientation === 'portrait' ? 'portrait' : 'landscape';
+        const curOrient = SCREEN_ORIENTATIONS.has(this.screenOrientation) ? this.screenOrientation : 'landscape';
         for (const btn of u.stOrientButtons) btn.classList.toggle('active', btn.dataset.orient === curOrient);
       }
       for (const btn of u.stPillModeButtons) {
@@ -6689,29 +8279,124 @@
       };
 
       addListen(u.exitBtn, 'click', (e) => { e.stopPropagation(); this.exit(); });
-      addListen(u.resBtn, 'click', (e) => {
-        e.stopPropagation();
-        if (this.ccOpen && this.panelTab === 'quality') {
-          this.ccOpen = false;
-        } else {
-          this.panelTab = 'quality';
-          this.ccOpen = true;
-        }
-        this.showHud(true);
-        this.renderUi();
-      });
-      addListen(u.statsBtn, 'click', (e) => {
-        e.stopPropagation();
-        if (this.ccOpen && this.panelTab === 'stats') {
-          this.ccOpen = false;
-        } else {
-          this.panelTab = 'stats';
-          this.ccOpen = true;
-          this.syncStatsUi();
-        }
-        this.showHud(true);
-        this.renderUi();
-      });
+      addListen(u.resBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('quality'); });
+      addListen(u.statsBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('stats'); });
+      if (u.dlBtn) addListen(u.dlBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('download'); });
+      if (u.dlPrimaryBtn) {
+        addListen(u.dlPrimaryBtn, 'click', async (e) => {
+          e.stopPropagation();
+          const info = this.currentDownloadInfo || resolveDownloadInfo(doc, v);
+          if (info.kind === 'youtube') {
+            openYouTubeDownloader(info.videoId, 'evdfrance');
+            u.dlStatusText.textContent = 'Opened evdfrance.fr downloader';
+            this.showToast('Opening download…');
+          } else if (info.kind === 'direct') {
+            triggerDirectVideoDownload(info.url, info.fileName, (msg) => {
+              if (this.ui && this.ui.dlStatusText) this.ui.dlStatusText.textContent = msg;
+              this.showToast(msg);
+            });
+          } else if (info.kind === 'hls') {
+            if (this.hlsDlActive) return;
+            this.hlsDlActive = true;
+            this.hlsDlCancelled = false;
+            u.dlProgBar.hidden = false;
+            u.dlCancelBtn.hidden = false;
+            u.dlPrimaryBtn.disabled = true;
+            try {
+              await downloadHlsStream(info.url, info.fileName, {
+                isCancelled: () => Boolean(this.hlsDlCancelled),
+                onProgress: (p) => {
+                  if (!this.ui) return;
+                  this.ui.dlProgFill.style.width = `${p.pct || 0}%`;
+                  this.ui.dlStatusText.textContent = p.text || '';
+                },
+              });
+              if (this.ui) this.ui.dlStatusText.textContent = 'Saved .ts file!';
+              this.showToast('HLS download complete');
+            } catch (err) {
+              const msg = err && err.message ? err.message : 'HLS download failed';
+              if (this.ui) this.ui.dlStatusText.textContent = msg;
+              this.showToast(msg);
+            } finally {
+              this.hlsDlActive = false;
+              this.hlsDlCancelled = false;
+              if (this.ui) {
+                this.ui.dlProgBar.hidden = true;
+                this.ui.dlCancelBtn.hidden = true;
+                this.ui.dlPrimaryBtn.disabled = false;
+              }
+            }
+          }
+        });
+      }
+      if (u.dlAltBtn) {
+        addListen(u.dlAltBtn, 'click', (e) => {
+          e.stopPropagation();
+          const info = this.currentDownloadInfo || resolveDownloadInfo(doc, v);
+          if (info.kind === 'youtube') {
+            openYouTubeDownloader(info.videoId, 'cobalt');
+            u.dlStatusText.textContent = 'Copied URL & opened Cobalt';
+            this.showToast('URL copied · Opening Cobalt');
+          } else if (info.kind === 'hls' && info.url) {
+            try { window.open(info.url, '_blank', 'noopener'); } catch (_) { /* ignore */ }
+          }
+        });
+      }
+      if (u.dlCancelBtn) {
+        addListen(u.dlCancelBtn, 'click', (e) => {
+          e.stopPropagation();
+          this.hlsDlCancelled = true;
+          u.dlStatusText.textContent = 'Cancelling...';
+        });
+      }
+      if (u.dlCopyUrlBtn) {
+        addListen(u.dlCopyUrlBtn, 'click', (e) => {
+          e.stopPropagation();
+          const info = this.currentDownloadInfo || resolveDownloadInfo(doc, v);
+          if (copyTextToClipboard(info.url)) {
+            u.dlStatusText.textContent = 'Stream URL copied';
+            this.showToast('Copied stream URL');
+          }
+        });
+      }
+      if (u.dlCopyCmdBtn) {
+        addListen(u.dlCopyCmdBtn, 'click', (e) => {
+          e.stopPropagation();
+          const info = this.currentDownloadInfo || resolveDownloadInfo(doc, v);
+          if (info.ytDlpCmd && copyTextToClipboard(info.ytDlpCmd)) {
+            u.dlStatusText.textContent = 'yt-dlp command copied';
+            this.showToast('Copied yt-dlp cmd');
+          }
+        });
+      }
+      if (u.dlSrtBtn) {
+        addListen(u.dlSrtBtn, 'click', (e) => {
+          e.stopPropagation();
+          const ok = exportCurrentSubtitlesAsSrt();
+          u.dlStatusText.textContent = ok ? 'Saved synced .srt!' : 'No loaded subtitles to export';
+          this.showToast(ok ? 'Downloaded .srt' : 'No subtitles loaded');
+        });
+      }
+      if (u.historyBtn) addListen(u.historyBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('history'); });
+      if (u.fsHistInput) {
+        addListen(u.fsHistInput, 'input', () => this.syncHistoryUi(true));
+        addListen(u.fsHistInput, 'keydown', (e) => e.stopPropagation());
+      }
+      if (u.fsHistSyncBtn) {
+        addListen(u.fsHistSyncBtn, 'click', async (e) => {
+          e.stopPropagation();
+          const cfg = loadSyncConfig();
+          if (cfg.provider === 'none') {
+            this.showToast('Setup Gist sync in Sub Stream Sync drawer');
+            return;
+          }
+          u.fsHistSyncBtn.textContent = '...';
+          const res = await runCloudSyncNow({ reason: 'fs-manual' });
+          if (this.ui && this.ui.fsHistSyncBtn) this.ui.fsHistSyncBtn.textContent = 'Sync Now';
+          this.syncHistoryUi(true);
+          this.showToast(res && res.ok ? `Synced (${res.count})` : ((res && res.error) || 'Sync error'));
+        });
+      }
       addListen(u.statsCopyBtn, 'click', (e) => {
         e.stopPropagation();
         const stats = collectVideoStats(doc, v);
@@ -6723,17 +8408,7 @@
           }, 1400);
         }
       });
-      addListen(u.speedBtn, 'click', (e) => {
-        e.stopPropagation();
-        if (this.ccOpen && this.panelTab === 'speed') {
-          this.ccOpen = false;
-        } else {
-          this.panelTab = 'speed';
-          this.ccOpen = true;
-        }
-        this.showHud(true);
-        this.renderUi();
-      });
+      addListen(u.speedBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('speed'); });
       for (const btn of u.stSpeedList.querySelectorAll('[data-rate]')) {
         addListen(btn, 'click', (e) => {
           e.stopPropagation();
@@ -6762,7 +8437,7 @@
         this.updateSubSettings({ delayMs: 0 });
       });
       // Blur dock buttons after click so Spacebar never re-triggers a focused button
-      [u.playBtn, u.backBtn, u.fwdBtn, u.cuePrevBtnDock, u.cueNextBtnDock, u.muteBtn, u.ccBtn, u.speedBtn, u.resBtn, u.statsBtn, u.settingsBtn, u.fsBtn].forEach((btn) => {
+      [u.playBtn, u.backBtn, u.fwdBtn, u.cuePrevBtnDock, u.cueNextBtnDock, u.muteBtn, u.ccBtn, u.speedBtn, u.resBtn, u.statsBtn, u.historyBtn, u.settingsBtn, u.fsBtn].forEach((btn) => {
         if (btn) addListen(btn, 'click', () => { if (typeof btn.blur === 'function') btn.blur(); });
       });
       addListen(u.lockBtn, 'click', (e) => {
@@ -6794,28 +8469,8 @@
       addListen(u.cueNextBtn, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(1); });
       addListen(u.cuePrevBtnDock, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(-1); });
       addListen(u.cueNextBtnDock, 'click', (e) => { e.stopPropagation(); this.jumpToRelativeCue(1); });
-      addListen(u.ccBtn, 'click', (e) => {
-        e.stopPropagation();
-        if (this.ccOpen && this.panelTab === 'subs') {
-          this.ccOpen = false;
-        } else {
-          this.panelTab = 'subs';
-          this.ccOpen = true;
-        }
-        this.showHud(true);
-        this.renderUi();
-      });
-      addListen(u.settingsBtn, 'click', (e) => {
-        e.stopPropagation();
-        if (this.ccOpen && this.panelTab === 'settings') {
-          this.ccOpen = false;
-        } else {
-          this.panelTab = 'settings';
-          this.ccOpen = true;
-        }
-        this.showHud(true);
-        this.renderUi();
-      });
+      addListen(u.ccBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('subs'); });
+      addListen(u.settingsBtn, 'click', (e) => { e.stopPropagation(); this.togglePanelTab('settings'); });
       addListen(u.panelCloseBtn, 'click', (e) => {
         e.stopPropagation();
         this.ccOpen = false;
@@ -6840,10 +8495,39 @@
       for (const btn of (u.stOrientButtons || [])) {
         addListen(btn, 'click', (e) => {
           e.stopPropagation();
-          const want = btn.dataset.orient === 'portrait' ? 'portrait' : 'landscape';
-          if ((this.screenOrientation === 'portrait' ? 'portrait' : 'landscape') !== want) this.toggleScreenOrientation();
+          const want = SCREEN_ORIENTATIONS.has(btn.dataset.orient) ? btn.dataset.orient : 'landscape';
+          this.updateSubSettings({ preferredOrientation: want });
+          this.lockScreenOrientation(want);
           this.showHud(true);
           this.renderUi();
+        });
+      }
+      if (u.zoomChipBtn) {
+        addListen(u.zoomChipBtn, 'click', (e) => {
+          e.stopPropagation();
+          this.setVideoZoom(DEFAULT_ZOOM, 0, 0);
+          this.showHud(true);
+        });
+      }
+      if (u.stZoomDown) {
+        addListen(u.stZoomDown, 'click', (e) => {
+          e.stopPropagation();
+          this.setVideoZoom((Number(this.videoZoom) || 1) - 0.15);
+          this.showHud(true);
+        });
+      }
+      if (u.stZoomUp) {
+        addListen(u.stZoomUp, 'click', (e) => {
+          e.stopPropagation();
+          this.setVideoZoom((Number(this.videoZoom) || 1) + 0.15);
+          this.showHud(true);
+        });
+      }
+      if (u.stZoomReset) {
+        addListen(u.stZoomReset, 'click', (e) => {
+          e.stopPropagation();
+          this.setVideoZoom(DEFAULT_ZOOM, 0, 0);
+          this.showHud(true);
         });
       }
       addListen(u.fsBtn, 'click', (e) => { e.stopPropagation(); this.toggleFullscreen(); });
@@ -7039,27 +8723,39 @@
         this.renderUi();
       });
 
-      // Seekbar pointer scrubbing + hover timestamp pill
-      const updateSeekTip = (clientX) => {
+      // Seekbar pointer scrubbing (rotation-aware for CSS force-landscape / force-portrait)
+      const resolveSeekRatio = (clientX, clientY) => {
+        const rect = u.seekWrap.getBoundingClientRect();
+        if (!rect) return 0;
+        const forceLand = Boolean(u.shell && u.shell.classList.contains('force-landscape'));
+        const forcePort = Boolean(u.shell && u.shell.classList.contains('force-portrait'));
+        if (forceLand && rect.height > 0) {
+          return clamp((clientY - rect.top) / rect.height, 0, 1, 0);
+        }
+        if (forcePort && rect.height > 0) {
+          return clamp((rect.bottom - clientY) / rect.height, 0, 1, 0);
+        }
+        if (rect.width <= 0) return 0;
+        return clamp((clientX - rect.left) / rect.width, 0, 1, 0);
+      };
+      this.resolveSeekRatio = resolveSeekRatio;
+
+      const updateSeekTip = (clientX, clientY) => {
         if (!u.seekTip) return;
         const dur = Number(v.duration);
         if (!Number.isFinite(dur) || dur <= 0) {
           u.seekTip.hidden = true;
           return;
         }
-        const rect = u.seekWrap.getBoundingClientRect();
-        if (!rect || rect.width <= 0) return;
-        const ratio = clamp((clientX - rect.left) / rect.width, 0, 1, 0);
+        const ratio = resolveSeekRatio(clientX, clientY);
         u.seekTip.textContent = formatClockTime(ratio * dur);
         u.seekTip.style.left = (ratio * 100).toFixed(2) + '%';
         u.seekTip.hidden = false;
       };
-      const seekToClientX = (clientX) => {
+      const seekToPointer = (clientX, clientY) => {
         const dur = Number(v.duration);
         if (!Number.isFinite(dur) || dur <= 0) return;
-        const rect = u.seekWrap.getBoundingClientRect();
-        if (!rect || rect.width <= 0) return;
-        const ratio = clamp((clientX - rect.left) / rect.width, 0, 1, 0);
+        const ratio = resolveSeekRatio(clientX, clientY);
         try { v.currentTime = ratio * dur; } catch (_) { /* ignore */ }
         this.renderProgress();
         if (overlayState.active) renderOverlayTick();
@@ -7068,33 +8764,47 @@
         if (e.button != null && e.button !== 0) return;
         e.stopPropagation();
         this.seeking = true;
+        if (this.hudTimer) { clearTimeout(this.hudTimer); this.hudTimer = null; }
         try { u.seekWrap.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
-        seekToClientX(e.clientX);
-        updateSeekTip(e.clientX);
+        seekToPointer(e.clientX, e.clientY);
+        updateSeekTip(e.clientX, e.clientY);
       });
       addListen(u.seekWrap, 'pointermove', (e) => {
-        updateSeekTip(e.clientX);
+        updateSeekTip(e.clientX, e.clientY);
         if (!this.seeking) return;
-        seekToClientX(e.clientX);
+        seekToPointer(e.clientX, e.clientY);
       });
       addListen(u.seekWrap, 'pointerleave', () => {
         if (!this.seeking && u.seekTip) u.seekTip.hidden = true;
       });
-      const finishSeek = () => {
+      const finishSeek = (e) => {
         if (u.seekTip) u.seekTip.hidden = true;
         if (!this.seeking) return;
+        try { if (e && e.pointerId != null) u.seekWrap.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
         this.seeking = false;
         this.scheduleHudHide();
       };
       addListen(u.seekWrap, 'pointerup', finishSeek);
       addListen(u.seekWrap, 'pointercancel', finishSeek);
 
-      // Gesture surface: tap = toggle HUD (or double-tap ±10s); hold = temporary 2× speed; swipe L=Brightness, R=Volume, H=Scrub
+      // Gesture surface:
+      // - 2-finger pinch = Zoom (0.75x - 3.00x) + pan
+      // - 1-finger: tap HUD, double-tap ±seek, hold 2x, L=Bright, R=Vol, H=Throttled Scrub
+      const activePointers = new Map();
       let gMode = '';
       let gStartX = 0;
       let gStartY = 0;
       let gStartVal = 0;
       let gPointerId = null;
+      let scrubTargetS = 0;
+      let lastScrubCommitAt = 0;
+      let lastScrubCommitS = 0;
+      let pinchStartDist = 0;
+      let pinchStartZoom = DEFAULT_ZOOM;
+      let pinchStartMidX = 0;
+      let pinchStartMidY = 0;
+      let pinchStartPanX = 0;
+      let pinchStartPanY = 0;
       let lastTapAt = 0;
       let lastTapSide = '';
       let tapTimer = null;
@@ -7112,18 +8822,53 @@
         }
       };
 
+      const projectDeltaForShell = (rawDx, rawDy) => {
+        const forceLand = Boolean(u.shell && u.shell.classList.contains('force-landscape'));
+        const forcePort = Boolean(u.shell && u.shell.classList.contains('force-portrait'));
+        return {
+          forceLand,
+          forcePort,
+          dx: forceLand ? rawDy : (forcePort ? -rawDy : rawDx),
+          dy: forceLand ? -rawDx : (forcePort ? rawDx : rawDy),
+        };
+      };
+
+      const beginPinchGesture = () => {
+        const pts = Array.from(activePointers.values());
+        if (pts.length < 2) return;
+        cancelHold2x(gMode === 'hold2x');
+        gPointerId = null;
+        gMode = 'pinch';
+        const p0 = pts[0];
+        const p1 = pts[1];
+        pinchStartDist = Math.max(12, Math.hypot(p1.x - p0.x, p1.y - p0.y));
+        pinchStartZoom = clamp(this.videoZoom, MIN_ZOOM, MAX_ZOOM, DEFAULT_ZOOM);
+        pinchStartMidX = (p0.x + p1.x) * 0.5;
+        pinchStartMidY = (p0.y + p1.y) * 0.5;
+        pinchStartPanX = Number(this.videoPanX) || 0;
+        pinchStartPanY = Number(this.videoPanY) || 0;
+      };
+
       addListen(u.gestures, 'pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0) return;
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        try { u.gestures.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+
+        if (activePointers.size >= 2 && !this.locked) {
+          beginPinchGesture();
+          return;
+        }
+        if (activePointers.size > 1) return;
+
         gPointerId = e.pointerId;
         gStartX = e.clientX;
         gStartY = e.clientY;
         gMode = this.locked ? 'locked' : 'pending';
-        try { u.gestures.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
         cancelHold2x(false);
         if (!this.locked && !this.ccOpen && v && !v.paused && !v.ended) {
           hold2xTimer = setTimeout(() => {
             hold2xTimer = null;
-            if (!this.active || gMode !== 'pending' || gPointerId === null) return;
+            if (!this.active || gMode !== 'pending' || gPointerId === null || activePointers.size !== 1) return;
             gMode = 'hold2x';
             holdPrevRate = Number(v.playbackRate) || Number(this.settings.playerSpeed) || 1;
             try { v.playbackRate = 2; } catch (_) { /* ignore */ }
@@ -7133,24 +8878,40 @@
       });
 
       addListen(u.gestures, 'pointermove', (e) => {
-        if (gPointerId === null || e.pointerId !== gPointerId || gMode === 'locked' || gMode === 'hold2x') return;
-        const rawDx = e.clientX - gStartX;
-        const rawDy = e.clientY - gStartY;
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+
+        if (gMode === 'pinch') {
+          const pts = Array.from(activePointers.values());
+          if (pts.length < 2) return;
+          const p0 = pts[0];
+          const p1 = pts[1];
+          const dist = Math.max(12, Math.hypot(p1.x - p0.x, p1.y - p0.y));
+          const midX = (p0.x + p1.x) * 0.5;
+          const midY = (p0.y + p1.y) * 0.5;
+          const nextZoom = pinchStartZoom * (dist / pinchStartDist);
+          const { dx, dy } = projectDeltaForShell(midX - pinchStartMidX, midY - pinchStartMidY);
+          this.setVideoZoom(nextZoom, pinchStartPanX + dx, pinchStartPanY + dy, { silent: false });
+          return;
+        }
+
+        if (gPointerId === null || e.pointerId !== gPointerId || gMode === 'locked' || gMode === 'hold2x' || gMode === 'pinch-end') return;
         const rect = u.gestures.getBoundingClientRect();
-        const forceLand = Boolean(u.shell && u.shell.classList.contains('force-landscape'));
-        const forcePort = Boolean(u.shell && u.shell.classList.contains('force-portrait'));
-        const dx = forceLand ? rawDy : (forcePort ? -rawDy : rawDx);
-        const dy = forceLand ? -rawDx : (forcePort ? rawDx : rawDy);
+        const { forceLand, forcePort, dx, dy } = projectDeltaForShell(e.clientX - gStartX, e.clientY - gStartY);
         const width = Math.max(240, (forceLand || forcePort ? rect.height : rect.width) || window.innerWidth || 360);
         const height = Math.max(200, (forceLand || forcePort ? rect.width : rect.height) || window.innerHeight || 640);
         const isLandscape = width > height;
 
         if (gMode === 'pending') {
-          if (Math.hypot(dx, dy) < 16) return;
+          if (Math.hypot(dx, dy) < 22) return;
           cancelHold2x(false);
-          if (Math.abs(dx) > Math.abs(dy) * 1.25) {
+          if (Math.abs(dx) > Math.abs(dy) * 1.45) {
             gMode = 'scrub';
             gStartVal = Number(v.currentTime) || 0;
+            scrubTargetS = gStartVal;
+            lastScrubCommitS = gStartVal;
+            lastScrubCommitAt = Date.now();
           } else {
             const isLeft = forceLand
               ? (gStartY - rect.top) < Math.max(1, rect.height) * 0.5
@@ -7162,11 +8923,28 @@
 
         if (gMode === 'scrub') {
           const dur = Number.isFinite(Number(v.duration)) && Number(v.duration) > 0 ? Number(v.duration) : Infinity;
-          const deltaS = (dx / width) * Math.min(120, Math.max(45, (dur === Infinity ? 120 : dur * (isLandscape ? 0.42 : 0.35))));
-          const next = clamp(gStartVal + deltaS, 0, dur, 0);
-          try { v.currentTime = next; } catch (_) { /* ignore */ }
-          this.showToast(formatClockTime(next));
-          this.renderProgress();
+          const spanS = Math.min(90, Math.max(40, (dur === Infinity ? 90 : dur * (isLandscape ? 0.32 : 0.25))));
+          const deltaS = (dx / width) * spanS;
+          scrubTargetS = clamp(gStartVal + deltaS, 0, dur, 0);
+          const relDelta = Math.round(scrubTargetS - gStartVal);
+          const relStr = relDelta === 0 ? '' : ` (${relDelta > 0 ? '+' : ''}${relDelta}s)`;
+          this.showToast(`${formatClockTime(scrubTargetS)}${relStr}`);
+
+          // Live preview seekbar fill/thumb without thrashing MSE/HLS keyframes
+          if (dur > 0 && Number.isFinite(dur) && u.seekFill && u.seekThumb) {
+            const pct = clamp((scrubTargetS / dur) * 100, 0, 100, 0);
+            u.seekFill.style.width = pct.toFixed(2) + '%';
+            u.seekThumb.style.left = pct.toFixed(2) + '%';
+            if (u.timeCur) u.timeCur.textContent = formatClockTime(scrubTargetS);
+          }
+
+          const now = Date.now();
+          if (now - lastScrubCommitAt >= 180 && Math.abs(scrubTargetS - lastScrubCommitS) >= 1.5) {
+            lastScrubCommitAt = now;
+            lastScrubCommitS = scrubTargetS;
+            try { v.currentTime = scrubTargetS; } catch (_) { /* ignore */ }
+            if (overlayState.active) renderOverlayTick();
+          }
         } else if (gMode === 'volume') {
           const vertSpan = Math.max(160, height * (isLandscape ? 0.65 : 0.48));
           const nextVol = clamp(gStartVal + (-dy / vertSpan), 0, 1, 1);
@@ -7185,9 +8963,24 @@
       });
 
       const finishGesture = (e) => {
-        if (gPointerId === null || (e.pointerId != null && e.pointerId !== gPointerId)) return;
-        try { u.gestures.releasePointerCapture(gPointerId); } catch (_) { /* ignore */ }
+        if (e && e.pointerId != null) {
+          activePointers.delete(e.pointerId);
+          try { u.gestures.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+        }
+        if (gMode === 'pinch') {
+          if (activePointers.size < 2) {
+            gMode = activePointers.size === 1 ? 'pinch-end' : '';
+            gPointerId = null;
+          }
+          return;
+        }
+        if (gMode === 'pinch-end') {
+          if (activePointers.size === 0) gMode = '';
+          return;
+        }
+        if (gPointerId === null || (e && e.pointerId != null && e.pointerId !== gPointerId)) return;
         const finished = gMode;
+        const isCancel = e && e.type === 'pointercancel';
         gPointerId = null;
         gMode = '';
         if (finished === 'hold2x') {
@@ -7195,11 +8988,19 @@
           return;
         }
         cancelHold2x(false);
+        if (finished === 'scrub') {
+          if (!isCancel) {
+            try { v.currentTime = scrubTargetS; } catch (_) { /* ignore */ }
+          }
+          this.renderProgress();
+          if (overlayState.active) renderOverlayTick();
+          return;
+        }
         if (finished === 'locked') {
           this.showHud(!this.hudVisible);
           return;
         }
-        if (finished !== 'pending') return;
+        if (finished !== 'pending' || isCancel) return;
 
         // Mouse click toggles play/pause (double-click toggles fullscreen/exit)
         if (e.pointerType === 'mouse') {
@@ -7331,7 +9132,7 @@
         const k = String(e.key || '');
         const kl = k.toLowerCase();
         const isSpace = k === ' ' || e.code === 'Space';
-        const isToggleKey = isSpace || k === 'Escape' || kl === 'k' || kl === 'm' || kl === 'q' || kl === 'c' || kl === 'i' || kl === 'r' || kl === 'b';
+        const isToggleKey = isSpace || k === 'Escape' || kl === 'k' || kl === 'm' || kl === 'q' || kl === 'c' || kl === 'd' || kl === 'i' || kl === 'h' || kl === 'g' || kl === 's' || kl === 'r' || kl === 'b' || kl === 'z';
         if (e.repeat && isToggleKey) {
           claimKey(e, true);
           return;
@@ -7380,39 +9181,39 @@
           this.toggleMute();
         } else if (kl === 'q') {
           claimKey(e);
-          if (this.ccOpen && this.panelTab === 'quality') {
-            this.ccOpen = false;
-          } else {
-            this.panelTab = 'quality';
-            this.ccOpen = true;
-          }
-          this.showHud(true);
-          this.renderUi();
+          this.togglePanelTab('quality');
         } else if (kl === 'c') {
           claimKey(e);
-          if (this.ccOpen && this.panelTab === 'subs') {
-            this.ccOpen = false;
-          } else {
-            this.panelTab = 'subs';
-            this.ccOpen = true;
-          }
-          this.showHud(true);
-          this.renderUi();
+          this.togglePanelTab('subs');
+        } else if (kl === 'd') {
+          claimKey(e);
+          this.togglePanelTab('speed');
         } else if (kl === 'i') {
           claimKey(e);
-          if (this.ccOpen && this.panelTab === 'stats') {
-            this.ccOpen = false;
-          } else {
-            this.panelTab = 'stats';
-            this.ccOpen = true;
-            this.syncStatsUi();
-          }
-          this.showHud(true);
-          this.renderUi();
+          this.togglePanelTab('stats');
+        } else if (kl === 'h') {
+          claimKey(e);
+          this.togglePanelTab('history');
+        } else if (kl === 'g') {
+          claimKey(e);
+          this.togglePanelTab('download');
+        } else if (kl === 's') {
+          claimKey(e);
+          this.togglePanelTab('settings');
         } else if (kl === 'b') {
           claimKey(e);
           this.updateSubSettings({ delayMs: 0 });
           this.showToast('Offset 0.0s');
+        } else if (k === '=' || k === '+') {
+          claimKey(e);
+          this.setVideoZoom((Number(this.videoZoom) || 1) + 0.15);
+        } else if (k === '-' || k === '_') {
+          claimKey(e);
+          this.setVideoZoom((Number(this.videoZoom) || 1) - 0.15);
+        } else if (kl === 'z') {
+          claimKey(e);
+          const isZoomed = Math.abs((Number(this.videoZoom) || 1) - 1) > 0.02;
+          this.setVideoZoom(isZoomed ? DEFAULT_ZOOM : 1.35, 0, 0);
         } else if (k === '<' || (e.shiftKey && k === ',')) {
           claimKey(e);
           this.stepSpeed(-1);
@@ -7586,8 +9387,49 @@
           if (typeof data.queryHint === 'string' && data.queryHint.trim()) {
             overlayState.pageQueryHint = data.queryHint.trim();
           }
+          if (typeof data.topUrl === 'string' && data.topUrl.trim()) {
+            overlayState.topPageUrl = normalizeHistoryUrl(data.topUrl) || data.topUrl.trim();
+          }
+          if (typeof data.topTitle === 'string' && data.topTitle.trim()) {
+            overlayState.topPageTitle = data.topTitle.trim();
+          }
           if (data.searchLang && SEARCH_LANGS.has(data.searchLang)) {
             overlayState.settings = sanitizeSettings({ ...overlayState.settings, searchLang: data.searchLang });
+          }
+          const pendingInfo = pickPrimaryVideoInfo();
+          if (pendingInfo && pendingInfo.video) {
+            applyPendingResumeToVideo(pendingInfo.video);
+          }
+          break;
+        }
+        case 'frame:open-download': {
+          const info = pickPrimaryVideoInfo();
+          if (unifiedPlayer.active) {
+            unifiedPlayer.panelTab = 'download';
+            unifiedPlayer.ccOpen = true;
+            unifiedPlayer.syncDownloadUi();
+            unifiedPlayer.showHud(true);
+            unifiedPlayer.renderUi();
+          } else if (info && info.video) {
+            const dl = resolveDownloadInfo(document, info.video);
+            if (dl.kind === 'direct') triggerDirectVideoDownload(dl.url, dl.fileName);
+            else if (dl.kind === 'hls') {
+              copyTextToClipboard(dl.url);
+              unifiedPlayer.enter(info.video, { requestFs: false, settings: overlayState.settings });
+              unifiedPlayer.panelTab = 'download';
+              unifiedPlayer.ccOpen = true;
+              unifiedPlayer.syncDownloadUi();
+              unifiedPlayer.renderUi();
+            }
+          }
+          break;
+        }
+        case 'frame:seek-to': {
+          const info = pickPrimaryVideoInfo();
+          const vid = (unifiedPlayer.active && unifiedPlayer.video) || (info && info.video);
+          if (vid && Number.isFinite(Number(data.time))) {
+            trySeekVideoElement(vid, Number(data.time));
+            if (unifiedPlayer.active) unifiedPlayer.showToast(`Resumed ${formatClockTime(Number(data.time))}`);
           }
           break;
         }
@@ -7661,11 +9503,23 @@
       }
     });
 
-    const onMediaActivity = () => reportChildVideoToTop(true);
+    const onMediaActivity = (ev) => {
+      reportChildVideoToTop(true);
+      const vid = (ev && ev.target && ev.target.tagName === 'VIDEO') ? ev.target : null;
+      if (vid) {
+        applyPendingResumeToVideo(vid);
+        if (!isYouTubeHost() && Number(vid.duration) >= 30 && Number(vid.currentTime) >= 5 && (!unifiedPlayer || !unifiedPlayer.active)) {
+          saveResumeTime(vid.currentTime, vid.duration, activeHistoryPageUrl(), {
+            title: overlayState.pageQueryHint || activeHistoryTitle(),
+          });
+        }
+      }
+    };
     document.addEventListener('play', onMediaActivity, true);
     document.addEventListener('playing', onMediaActivity, true);
     document.addEventListener('loadedmetadata', onMediaActivity, true);
     document.addEventListener('canplay', onMediaActivity, true);
+    document.addEventListener('timeupdate', recordPassiveVideoProgress, true);
 
     if (typeof MutationObserver === 'function') {
       let mutTimer = null;
@@ -7757,6 +9611,11 @@
     takeoverFullscreenIframe: null,
     drawerOpen: false,
     drawerOpenedAt: 0,
+    drawerTab: 'controls',    // 'controls' | 'history'
+    historyQuery: '',
+    syncSetupOpen: false,
+    syncNotice: '',
+    lastHistorySig: '',
     sheetSearchOpen: false,
     sheetSearchQuery: '',
     sheetSearchLoading: false,
@@ -8389,6 +10248,10 @@
         this.drawerOpenedAt = Date.now();
         this.ensureUi();
         this.pingAllChildIframes();
+        const cfg = loadSyncConfig();
+        if (cfg.provider !== 'none' && cfg.autoSync && (Date.now() - (cfg.lastSyncAt || 0) > 30000)) {
+          runCloudSyncNow({ reason: 'drawer-open' }).catch(() => {});
+        }
       }
       this.renderUi();
     },
@@ -8571,9 +10434,11 @@
         }
         .ss-sheet {
           width: 100%;
-          max-width: 460px;
+          min-width: 0;
+          max-width: min(100%, 460px);
           max-height: 84dvh;
           overflow-y: auto;
+          overflow-x: hidden;
           overscroll-behavior: contain;
           background: linear-gradient(160deg, rgba(10, 19, 18, 0.98), rgba(3, 8, 7, 0.99));
           border: 1px solid var(--stroke);
@@ -8635,6 +10500,7 @@
         .ss-card {
           background: var(--card); border: 1px solid var(--stroke); border-radius: 16px;
           padding: 12px; display: flex; flex-direction: column; gap: 10px;
+          width: 100%; min-width: 0;
         }
         .ss-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
         .ss-card-title { font-size: 13px; font-weight: 700; color: var(--text); letter-spacing: 0.01em; }
@@ -8731,13 +10597,15 @@
         .ss-search-box {
           display: flex; flex-direction: column; gap: 8px;
           padding-top: 6px; border-top: 1px solid var(--stroke);
+          width: 100%; min-width: 0;
         }
-        .ss-search-row { display: flex; align-items: center; gap: 6px; }
+        .ss-search-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
         .ss-text-input {
-          flex: 1 1 auto; min-width: 0; min-height: 42px; padding: 6px 10px;
+          width: 100%; min-width: 0; min-height: 42px; padding: 6px 10px;
           border-radius: 10px; border: 1px solid var(--stroke-strong);
-          background: #060d0c; color: var(--text); font-size: 16px;
+          background: #060d0c; color: var(--text); font-size: 14.5px; box-sizing: border-box;
         }
+        .ss-search-row .ss-text-input { width: auto; flex: 1 1 0%; min-width: 0; }
         .ss-search-go {
           min-height: 42px; padding: 0 14px; border-radius: 10px; border: none;
           background: var(--accent); color: #02140b; font-size: 13px; font-weight: 800; cursor: pointer;
@@ -8756,6 +10624,55 @@
         .ss-search-item-title { font-size: 13px; font-weight: 700; color: var(--text); word-break: break-word; }
         .ss-search-item-meta { font-size: 11px; color: var(--muted); }
         .ss-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+        .ss-hist-list {
+          display: flex; flex-direction: column; gap: 8px;
+          max-height: 46vh; overflow-y: auto; overscroll-behavior: contain;
+        }
+        .ss-hist-item {
+          display: flex; flex-direction: column; gap: 6px;
+          padding: 10px 11px; border-radius: 12px;
+          background: rgba(255, 255, 255, 0.04); border: 1px solid var(--stroke);
+        }
+        .ss-hist-top {
+          display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+        }
+        .ss-hist-title {
+          font-size: 13.5px; font-weight: 700; color: var(--text); line-height: 1.3;
+          word-break: break-word; flex: 1 1 auto; min-width: 0;
+        }
+        .ss-hist-del {
+          width: 26px; height: 26px; flex: 0 0 auto; border-radius: 8px;
+          border: 1px solid var(--stroke); background: rgba(255, 255, 255, 0.06);
+          color: var(--muted); font-size: 13px; cursor: pointer;
+          display: inline-flex; align-items: center; justify-content: center;
+        }
+        .ss-hist-del:hover { color: #ffb3ba; border-color: rgba(255, 93, 108, 0.45); }
+        .ss-hist-meta {
+          display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+          font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+        }
+        .ss-hist-bar {
+          width: 100%; height: 4px; border-radius: 999px;
+          background: rgba(255, 255, 255, 0.14); overflow: hidden;
+        }
+        .ss-hist-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+        .ss-hist-actions {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        }
+        .ss-hist-resume {
+          min-height: 34px; padding: 0 12px; border-radius: 9px;
+          background: rgba(53, 223, 134, 0.16); border: 1px solid rgba(53, 223, 134, 0.42);
+          color: var(--accent); font-size: 12px; font-weight: 800;
+          text-decoration: none; cursor: pointer;
+          display: inline-flex; align-items: center; justify-content: center;
+        }
+        .ss-sync-status {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+          background: rgba(255, 255, 255, 0.08); border: 1px solid var(--stroke); color: var(--muted);
+        }
+        .ss-sync-status.ok { background: rgba(53, 223, 134, 0.14); border-color: rgba(53, 223, 134, 0.38); color: var(--accent); }
+        .ss-sync-status.err { background: rgba(255, 93, 108, 0.14); border-color: rgba(255, 93, 108, 0.4); color: #ff8e99; }
         .ss-footer {
           display: flex; align-items: center; justify-content: space-between;
           padding-top: 2px; font-size: 12px; color: var(--muted-soft);
@@ -8791,11 +10708,13 @@
       // Hero Sync Card
       const toggleBtn = h('button', { type: 'button', className: 'ss-primary-btn', id: 'ssToggleBtn', disabled: true, text: 'Start Imported Sync' });
       const launchPlayerBtn = h('button', { type: 'button', className: 'ss-ghost-btn', id: 'ssLaunchPlayerBtn', disabled: true, text: 'Unified Player (Takeover)', style: 'width:100%;border-color:rgba(53,223,134,0.42);color:#35df86;' });
+      const drawerDownloadBtn = h('button', { type: 'button', className: 'ss-ghost-btn', id: 'ssDrawerDownloadBtn', text: 'Download Video', style: 'width:100%;' });
       const statusText = h('p', { className: 'ss-status-text', id: 'ssStatusText', text: 'Load an .srt or .vtt subtitle file to start.' });
       const rescanBtn = h('button', { type: 'button', className: 'ss-link-btn', id: 'ssRescanBtn', text: 'Rescan' });
       const heroCard = h('section', { className: 'ss-card' }, [
         toggleBtn,
         launchPlayerBtn,
+        drawerDownloadBtn,
         h('div', { className: 'ss-status-row' }, [statusText, rescanBtn]),
       ]);
 
@@ -9009,6 +10928,102 @@
         h('span', { text: 'v' + VERSION }),
       ]);
 
+      // Drawer Tab Switcher: Controls vs Watch History (non-YouTube) & Cloud Sync
+      const navControlsBtn = h('button', { type: 'button', dataset: { drawerTab: 'controls' }, text: 'Controls' });
+      const navHistoryBtn = h('button', { type: 'button', dataset: { drawerTab: 'history' }, text: 'History' });
+      const drawerTabBar = h('div', { className: 'ss-segment ss-segment--two', role: 'tablist', 'aria-label': 'Drawer views' }, [
+        navControlsBtn,
+        navHistoryBtn,
+      ]);
+
+      const controlsView = h('div', { style: 'display:flex;flex-direction:column;gap:12px;' }, [
+        heroCard,
+        fileCard,
+        timingCard,
+        displayCard,
+      ]);
+
+      // Watch History & Cross-Device Cloud Sync View
+      const syncStatusPill = h('span', { className: 'ss-sync-status', id: 'ssSyncStatus', text: 'Local Only' });
+      const syncNowBtn = h('button', { type: 'button', className: 'ss-search-go', style: 'min-height:36px;padding:0 12px;', text: 'Sync Now' });
+      const syncSetupToggleBtn = h('button', { type: 'button', className: 'ss-link-btn', text: 'Setup' });
+      const syncProviderButtons = [
+        { label: 'GitHub Gist', provider: 'gist' },
+        { label: 'Custom URL', provider: 'custom' },
+        { label: 'Off', provider: 'none' },
+      ].map((p) => h('button', { type: 'button', dataset: { syncProvider: p.provider }, text: p.label }));
+      const syncTokenInput = h('input', {
+        type: 'password',
+        className: 'ss-text-input',
+        placeholder: 'GitHub token (gist scope) or Bearer token',
+        'aria-label': 'Sync token',
+      });
+      const syncIdOrUrlInput = h('input', {
+        type: 'text',
+        className: 'ss-text-input',
+        placeholder: 'Gist ID (blank = create private Gist) or https://...',
+        'aria-label': 'Gist ID or Custom URL',
+      });
+      const syncConnectBtn = h('button', { type: 'button', className: 'ss-primary-btn', style: 'min-height:40px;font-size:13px;', text: 'Save & Sync' });
+      const syncCopyPairBtn = h('button', { type: 'button', className: 'ss-ghost-btn', style: 'min-height:36px;font-size:12px;', text: 'Copy Pairing Code' });
+      const syncPairInput = h('input', {
+        type: 'text',
+        className: 'ss-text-input',
+        placeholder: 'Paste SSYNC1:... pairing code from PC',
+        'aria-label': 'Pairing code',
+      });
+      const syncApplyPairBtn = h('button', { type: 'button', className: 'ss-search-go', style: 'min-height:40px;padding:0 12px;', text: 'Pair' });
+      const syncExportBtn = h('button', { type: 'button', className: 'ss-ghost-btn', style: 'min-height:36px;font-size:12px;flex:1;', text: 'Export JSON' });
+      const syncImportBtn = h('button', { type: 'button', className: 'ss-ghost-btn', style: 'min-height:36px;font-size:12px;flex:1;', text: 'Import JSON' });
+      const syncNoticeText = h('span', { className: 'ss-file-meta', text: 'Private Gist syncs & merges history automatically across PC and Mobile Edge.' });
+      const syncSetupBox = h('div', { className: 'ss-search-box', hidden: true }, [
+        h('div', { className: 'ss-segment', role: 'group', 'aria-label': 'Cloud sync provider' }, syncProviderButtons),
+        syncTokenInput,
+        syncIdOrUrlInput,
+        syncConnectBtn,
+        syncCopyPairBtn,
+        h('div', { className: 'ss-search-row' }, [syncPairInput, syncApplyPairBtn]),
+        h('div', { style: 'display:flex;gap:8px;' }, [syncExportBtn, syncImportBtn]),
+        syncNoticeText,
+      ]);
+      const syncCard = h('section', { className: 'ss-card' }, [
+        h('div', { className: 'ss-row-between' }, [
+          h('span', { className: 'ss-card-title', text: 'Cross-Device Sync' }),
+          syncStatusPill,
+        ]),
+        h('div', { className: 'ss-row-between' }, [
+          syncNowBtn,
+          syncSetupToggleBtn,
+        ]),
+        syncSetupBox,
+      ]);
+
+      const histFilterInput = h('input', {
+        type: 'search',
+        className: 'ss-text-input',
+        placeholder: 'Filter watched videos...',
+        'aria-label': 'Filter watch history',
+      });
+      const histClearBtn = h('button', { type: 'button', className: 'ss-link-btn', style: 'color:#ff8e99;', text: 'Clear All' });
+      const histCountMeta = h('span', { className: 'ss-file-meta', text: 'YouTube videos ignored automatically' });
+      const histList = h('div', { className: 'ss-hist-list' });
+      const histEmpty = h('p', { className: 'ss-file-meta', text: 'No non-YouTube watch history yet.' });
+      const histCard = h('section', { className: 'ss-card' }, [
+        h('div', { className: 'ss-row-between' }, [
+          h('span', { className: 'ss-card-title', text: 'Watch History' }),
+          histClearBtn,
+        ]),
+        histFilterInput,
+        histCountMeta,
+        histEmpty,
+        histList,
+      ]);
+
+      const historyView = h('div', { style: 'display:flex;flex-direction:column;gap:12px;', hidden: true }, [
+        syncCard,
+        histCard,
+      ]);
+
       const sheet = h('section', {
         className: 'ss-sheet',
         id: 'ssSheet',
@@ -9018,10 +11033,9 @@
       }, [
         h('div', { className: 'ss-handle', 'aria-hidden': 'true' }),
         header,
-        heroCard,
-        fileCard,
-        timingCard,
-        displayCard,
+        drawerTabBar,
+        controlsView,
+        historyView,
         footer,
       ]);
 
@@ -9042,6 +11056,7 @@
         closeBtn,
         toggleBtn,
         launchPlayerBtn,
+        drawerDownloadBtn,
         rescanBtn,
         statusText,
         cueCount,
@@ -9079,10 +11094,39 @@
         pillStatusText,
         resetPillPosBtn,
         nudgeButtons,
+        navControlsBtn,
+        navHistoryBtn,
+        controlsView,
+        historyView,
+        syncStatusPill,
+        syncNowBtn,
+        syncSetupToggleBtn,
+        syncSetupBox,
+        syncProviderButtons,
+        syncTokenInput,
+        syncIdOrUrlInput,
+        syncConnectBtn,
+        syncCopyPairBtn,
+        syncPairInput,
+        syncApplyPairBtn,
+        syncExportBtn,
+        syncImportBtn,
+        syncNoticeText,
+        histFilterInput,
+        histClearBtn,
+        histCountMeta,
+        histList,
+        histEmpty,
       };
 
       this.bindUiEvents();
       this.positionPill();
+      subscribeSyncUpdates(() => {
+        if (this.drawerOpen && this.drawerTab === 'history') {
+          this.renderHistoryView();
+        }
+      });
+      return this.ui;
       return this.ui;
     },
 
@@ -9272,6 +11316,31 @@
         else this.launchUnifiedPlayer();
       });
 
+      ui.drawerDownloadBtn.addEventListener('click', () => {
+        const best = this.getBestVideoTarget();
+        if (best && best.kind === 'remote' && best.frameId) {
+          const remote = this.remoteFrames.get(best.frameId);
+          if (remote && remote.source) {
+            this.setStatus('Opening download options in player frame...', 'ok');
+            postToFrame(remote.source, { type: 'frame:open-download', frameId: best.frameId });
+            return;
+          }
+        }
+        const vid = (best && best.video) || null;
+        const info = resolveDownloadInfo(document, vid);
+        if (info.kind === 'youtube') {
+          openYouTubeDownloader(info.videoId, 'evdfrance');
+          this.setStatus('Opened YouTube HD/4K downloader (evdfrance.fr).', 'ok');
+        } else if (info.kind === 'direct') {
+          triggerDirectVideoDownload(info.url, info.fileName, (msg) => this.setStatus(msg, 'ok'));
+        } else if (info.kind === 'hls') {
+          copyTextToClipboard(info.url);
+          this.setStatus('HLS (.m3u8) URL copied! Use Unified Player (G) for direct .ts save.', 'ok');
+        } else {
+          this.setStatus('No direct video stream detected yet. Play video first or open Unified Player (G).', 'idle');
+        }
+      });
+
       ui.rescanBtn.addEventListener('click', () => this.rescanVideos());
 
       ui.filePickBtn.addEventListener('click', () => {
@@ -9402,6 +11471,253 @@
         this.resetPillPosition();
         this.setStatus('Floating CC position reset to visible screen edge.', 'ok');
       });
+
+      // Drawer Controls / History Tab Switcher + Sync Controls
+      const setDrawerTab = (tab) => {
+        this.drawerTab = tab === 'history' ? 'history' : 'controls';
+        if (this.drawerTab === 'history') {
+          const cfg = loadSyncConfig();
+          if (cfg.provider !== 'none' && cfg.autoSync && (Date.now() - (cfg.lastSyncAt || 0) > 15000)) {
+            runCloudSyncNow({ reason: 'history-tab' }).catch(() => {});
+          }
+        }
+        this.renderUi();
+      };
+      ui.navControlsBtn.addEventListener('click', () => setDrawerTab('controls'));
+      ui.navHistoryBtn.addEventListener('click', () => setDrawerTab('history'));
+
+      ui.syncSetupToggleBtn.addEventListener('click', () => {
+        this.syncSetupOpen = !this.syncSetupOpen;
+        this.renderHistoryView();
+      });
+
+      for (const btn of ui.syncProviderButtons) {
+        btn.addEventListener('click', () => {
+          const nextProv = btn.dataset.syncProvider;
+          saveSyncConfig({ provider: nextProv });
+          this.syncNotice = nextProv === 'none' ? 'Cloud sync turned off.' : `Provider: ${nextProv === 'gist' ? 'Private GitHub Gist' : 'Custom URL'}`;
+          this.renderHistoryView();
+        });
+      }
+
+      ui.syncConnectBtn.addEventListener('click', async () => {
+        const cfg = loadSyncConfig();
+        const token = String(ui.syncTokenInput.value || '').trim();
+        const idOrUrl = String(ui.syncIdOrUrlInput.value || '').trim();
+        const prov = cfg.provider === 'custom' ? 'custom' : 'gist';
+        if (prov === 'gist') {
+          if (!token) {
+            this.syncNotice = 'Paste your GitHub Personal Access Token (gist scope).';
+            this.renderHistoryView();
+            return;
+          }
+          if (!idOrUrl) {
+            this.syncNotice = 'Creating private GitHub Gist...';
+            this.renderHistoryView();
+            try {
+              const created = await createSyncGist(token);
+              ui.syncIdOrUrlInput.value = created.gistId;
+              this.syncNotice = `Connected! Gist ${created.gistId.slice(0, 8)}... created & synced.`;
+            } catch (err) {
+              this.syncNotice = err && err.message ? err.message : 'Failed to create Gist';
+            }
+            this.renderHistoryView();
+            return;
+          }
+          saveSyncConfig({ provider: 'gist', token, gistId: idOrUrl, autoSync: true });
+        } else {
+          if (!idOrUrl) {
+            this.syncNotice = 'Enter your custom HTTPS sync endpoint URL.';
+            this.renderHistoryView();
+            return;
+          }
+          saveSyncConfig({ provider: 'custom', customUrl: idOrUrl, token, autoSync: true });
+        }
+        this.syncNotice = 'Syncing...';
+        this.renderHistoryView();
+        const res = await runCloudSyncNow({ reason: 'connect' });
+        this.syncNotice = res && res.ok ? `Synced (${res.count} items).` : (res && res.error ? res.error : 'Sync failed');
+        this.renderHistoryView();
+      });
+
+      ui.syncNowBtn.addEventListener('click', async () => {
+        const cfg = loadSyncConfig();
+        if (cfg.provider === 'none') {
+          this.syncSetupOpen = true;
+          this.syncNotice = 'Configure GitHub Gist or Custom URL first.';
+          this.renderHistoryView();
+          return;
+        }
+        this.syncNotice = 'Syncing across devices...';
+        this.renderHistoryView();
+        const res = await runCloudSyncNow({ reason: 'manual' });
+        this.syncNotice = res && res.ok ? `Synced (${res.count} items).` : (res && res.error ? res.error : 'Sync failed');
+        this.renderHistoryView();
+      });
+
+      ui.syncCopyPairBtn.addEventListener('click', async () => {
+        const cfg = loadSyncConfig();
+        if (cfg.provider === 'none' || (cfg.provider === 'gist' && (!cfg.gistId || !cfg.token))) {
+          this.syncNotice = 'Connect sync on this device first before copying pairing code.';
+          this.renderHistoryView();
+          return;
+        }
+        const code = encodePairingCode(cfg);
+        const copied = await copyTextToClipboard(code);
+        this.syncNotice = copied ? 'Pairing code copied! Paste it in Mobile Edge Setup.' : `Pairing code: ${code}`;
+        this.renderHistoryView();
+      });
+
+      ui.syncApplyPairBtn.addEventListener('click', async () => {
+        const decoded = decodePairingCode(ui.syncPairInput.value);
+        if (!decoded) {
+          this.syncNotice = 'Invalid pairing code (expected SSYNC1:...).';
+          this.renderHistoryView();
+          return;
+        }
+        saveSyncConfig(decoded);
+        ui.syncPairInput.value = '';
+        ui.syncTokenInput.value = decoded.token || '';
+        ui.syncIdOrUrlInput.value = decoded.provider === 'custom' ? (decoded.customUrl || '') : (decoded.gistId || '');
+        this.syncNotice = 'Paired! Pulling remote history...';
+        this.renderHistoryView();
+        const res = await runCloudSyncNow({ reason: 'pair' });
+        this.syncNotice = res && res.ok ? `Paired & synced (${res.count} items).` : (res && res.error ? res.error : 'Sync error');
+        this.renderHistoryView();
+      });
+
+      ui.syncExportBtn.addEventListener('click', async () => {
+        const json = JSON.stringify(loadHistoryStore(), null, 2);
+        const copied = await copyTextToClipboard(json);
+        this.syncNotice = copied ? 'History JSON copied to clipboard!' : 'Copy unavailable in this frame.';
+        this.renderHistoryView();
+      });
+
+      ui.syncImportBtn.addEventListener('click', () => {
+        const raw = typeof window.prompt === 'function' ? window.prompt('Paste exported History JSON:') : '';
+        if (!raw) return;
+        try {
+          const parsed = JSON.parse(raw);
+          const { store } = mergeSyncPayloads(loadHistoryStore(), parsed);
+          pruneAndWriteHistoryStore(store);
+          this.lastHistorySig = '';
+          this.syncNotice = 'Imported & merged history JSON.';
+          scheduleAutoSyncPush(600);
+          this.renderHistoryView();
+        } catch (_) {
+          this.syncNotice = 'Invalid JSON backup.';
+          this.renderHistoryView();
+        }
+      });
+
+      ui.histFilterInput.addEventListener('input', () => {
+        this.historyQuery = ui.histFilterInput.value;
+        this.renderHistoryView(true);
+      });
+
+      ui.histClearBtn.addEventListener('click', () => {
+        clearAllHistoryEntries();
+        this.lastHistorySig = '';
+        this.renderHistoryView(true);
+      });
+    },
+
+    renderHistoryView(forceListRebuild = false) {
+      const ui = this.ui;
+      if (!ui || !ui.historyView) return;
+      const cfg = loadSyncConfig();
+      const allCount = getSortedHistoryList('').length;
+
+      if (ui.navHistoryBtn) {
+        ui.navHistoryBtn.textContent = allCount > 0 ? `History (${allCount})` : 'History';
+      }
+
+      if (cfg.provider === 'none') {
+        ui.syncStatusPill.textContent = 'Local Only';
+        ui.syncStatusPill.className = 'ss-sync-status';
+      } else if (cfg.lastSyncStatus === 'Error') {
+        ui.syncStatusPill.textContent = 'Sync Error';
+        ui.syncStatusPill.className = 'ss-sync-status err';
+      } else if (cfg.lastSyncStatus === 'Syncing...') {
+        ui.syncStatusPill.textContent = 'Syncing...';
+        ui.syncStatusPill.className = 'ss-sync-status';
+      } else if (cfg.lastSyncAt > 0) {
+        ui.syncStatusPill.textContent = `Synced · ${formatRelativeTime(cfg.lastSyncAt)}`;
+        ui.syncStatusPill.className = 'ss-sync-status ok';
+      } else {
+        ui.syncStatusPill.textContent = 'Ready to Sync';
+        ui.syncStatusPill.className = 'ss-sync-status ok';
+      }
+
+      ui.syncSetupBox.hidden = !this.syncSetupOpen;
+      ui.syncSetupToggleBtn.textContent = this.syncSetupOpen ? 'Hide Setup' : 'Setup';
+      if (this.syncSetupOpen) {
+        for (const btn of ui.syncProviderButtons) {
+          btn.classList.toggle('active', btn.dataset.syncProvider === cfg.provider);
+        }
+        if (ui.shadow.activeElement !== ui.syncTokenInput && !ui.syncTokenInput.value && cfg.token) {
+          ui.syncTokenInput.value = cfg.token;
+        }
+        if (ui.shadow.activeElement !== ui.syncIdOrUrlInput && !ui.syncIdOrUrlInput.value) {
+          ui.syncIdOrUrlInput.value = cfg.provider === 'custom' ? cfg.customUrl : cfg.gistId;
+        }
+        ui.syncNoticeText.textContent = this.syncNotice || cfg.lastSyncError || 'Private Gist syncs & merges history automatically across PC and Mobile Edge.';
+      }
+
+      const list = getSortedHistoryList(this.historyQuery);
+      ui.histCountMeta.textContent = list.length
+        ? `${list.length} video${list.length === 1 ? '' : 's'} · YouTube ignored automatically`
+        : 'YouTube videos ignored automatically';
+      ui.histClearBtn.hidden = allCount === 0;
+      ui.histEmpty.hidden = list.length > 0;
+
+      const sig = list.map((it) => `${it.url}@${it.currentTime}:${it.updatedAt}`).join('|');
+      if (!forceListRebuild && sig === this.lastHistorySig) return;
+      this.lastHistorySig = sig;
+      ui.histList.textContent = '';
+
+      const h = (tag, props, children) => createUiEl(document, tag, props, children);
+      for (const item of list) {
+        const pct = item.duration > 0 ? clamp((item.currentTime / item.duration) * 100, 0, 100, 0) : 0;
+        const delBtn = h('button', { type: 'button', className: 'ss-hist-del', title: 'Remove from history', 'aria-label': 'Remove from history', text: '✕' });
+        const resumeLink = h('a', {
+          className: 'ss-hist-resume',
+          href: item.url,
+          rel: 'noopener noreferrer',
+          text: item.currentTime >= 15 ? `Resume ${formatClockTime(item.currentTime)}` : 'Open',
+        });
+        const metaParts = [item.host || 'web', formatRelativeTime(item.updatedAt), `${formatClockTime(item.currentTime)} / ${formatClockTime(item.duration)}`];
+        if (item.subtitleName) metaParts.push(item.subtitleName);
+        const rowEl = h('div', { className: 'ss-hist-item', dataset: { histUrl: item.url } }, [
+          h('div', { className: 'ss-hist-top' }, [
+            h('span', { className: 'ss-hist-title', text: item.title }),
+            delBtn,
+          ]),
+          h('div', { className: 'ss-hist-meta', text: metaParts.join(' · ') }),
+          h('div', { className: 'ss-hist-bar' }, [
+            h('div', { className: 'ss-hist-fill', style: `width:${pct.toFixed(1)}%;` }),
+          ]),
+          h('div', { className: 'ss-hist-actions' }, [
+            h('span', { className: 'ss-file-meta', text: `${Math.round(pct)}% watched` }),
+            resumeLink,
+          ]),
+        ]);
+        // Mutate only this row in place on delete (no full-list repaint flicker)
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          deleteHistoryEntry(item.url);
+          rowEl.remove();
+          const remaining = getSortedHistoryList('').length;
+          if (ui.navHistoryBtn) ui.navHistoryBtn.textContent = remaining > 0 ? `History (${remaining})` : 'History';
+          ui.histEmpty.hidden = ui.histList.children.length > 0;
+          ui.histClearBtn.hidden = remaining === 0;
+        });
+        resumeLink.addEventListener('click', (e) => {
+          e.preventDefault();
+          resumeHistoryItem(item);
+        });
+        ui.histList.appendChild(rowEl);
+      }
     },
 
     renderUi() {
@@ -9446,6 +11762,17 @@
 
       ui.backdrop.hidden = !this.drawerOpen;
       if (!this.drawerOpen) return;
+
+      const isHistory = this.drawerTab === 'history';
+      ui.navControlsBtn.classList.toggle('active', !isHistory);
+      ui.navHistoryBtn.classList.toggle('active', isHistory);
+      ui.controlsView.hidden = isHistory;
+      ui.historyView.hidden = !isHistory;
+      const totalHist = getSortedHistoryList('').length;
+      ui.navHistoryBtn.textContent = totalHist > 0 ? `History (${totalHist})` : 'History';
+      if (isHistory) {
+        this.renderHistoryView();
+      }
 
       if (this.syncActive) {
         ui.statePill.textContent = this.activeTargetKind === 'remote' ? 'Syncing (Iframe)' : 'Syncing';
@@ -9626,16 +11953,18 @@
                 origin: String(data.origin || ''),
                 lastSeen: Date.now(),
               });
-              // Push auto-detected movie code/title down to the player iframe for fullscreen Search!
+              // Push top page URL/title + auto-detected movie code/title down to player iframe!
               const queryHint = extractPageSearchQuery();
-              if (queryHint) {
-                postToFrame(event.source, {
-                  type: 'frame:page-meta',
-                  frameId: data.frameId,
-                  queryHint,
-                  searchLang: this.settings.searchLang,
-                });
-              }
+              const topUrl = normalizeHistoryUrl(currentPageKey());
+              const topTitle = (typeof document !== 'undefined' && document.title) || '';
+              postToFrame(event.source, {
+                type: 'frame:page-meta',
+                frameId: data.frameId,
+                queryHint: queryHint || '',
+                topUrl: topUrl || '',
+                topTitle,
+                searchLang: this.settings.searchLang,
+              });
             } else {
               this.remoteFrames.delete(data.frameId);
             }
@@ -9700,6 +12029,16 @@
             this.setStatus('Subtitle cleared. Ready to load a new file or search.', 'idle');
             break;
           }
+          case 'history:navigate': {
+            if (typeof data.url === 'string' && /^https?:\/\//i.test(data.url)) {
+              try {
+                window.location.href = data.url;
+              } catch (_) {
+                if (typeof window.open === 'function') window.open(data.url, '_blank', 'noopener');
+              }
+            }
+            break;
+          }
           case 'frame:open-drawer': {
             this.everSawPlayer = true;
             if (!this.drawerOpen) this.setDrawerOpen(true);
@@ -9740,13 +12079,21 @@
         }
       });
 
-      const scanVideos = () => {
+      const scanVideos = (ev) => {
+        const vid = (ev && ev.target && ev.target.tagName === 'VIDEO') ? ev.target : null;
+        if (vid) {
+          applyPendingResumeToVideo(vid);
+        } else {
+          const localInfo = pickPrimaryVideoInfo();
+          if (localInfo && localInfo.video) applyPendingResumeToVideo(localInfo.video);
+        }
         if (!this.tryAttachArmedSession()) this.renderUi();
       };
       document.addEventListener('play', scanVideos, true);
       document.addEventListener('playing', scanVideos, true);
       document.addEventListener('loadedmetadata', scanVideos, true);
       document.addEventListener('canplay', scanVideos, true);
+      document.addEventListener('timeupdate', recordPassiveVideoProgress, true);
 
       if (typeof MutationObserver === 'function') {
         let mutTimer = null;
@@ -10111,9 +12458,36 @@
       readYouTubeDomCaptionText,
       detectQualityController,
       collectVideoStats,
+      sniffedStreams,
+      classifyMediaUrl,
+      recordSniffedMediaUrl,
+      sanitizeDownloadFilename,
+      exportCuesToSrt,
+      parseHlsPlaylist,
+      resolveDownloadInfo,
+      openYouTubeDownloader,
       loadResumeTime,
       saveResumeTime,
       clearResumeTime,
+      activeHistoryPageUrl,
+      setPendingResume,
+      getPendingResumeForUrl,
+      clearPendingResume,
+      applyPendingResumeToVideo,
+      resumeHistoryItem,
+      normalizeHistoryUrl,
+      recordWatchHistory,
+      deleteHistoryEntry,
+      clearAllHistoryEntries,
+      getSortedHistoryList,
+      mergeSyncPayloads,
+      loadHistoryStore,
+      loadSyncConfig,
+      saveSyncConfig,
+      encodePairingCode,
+      decodePairingCode,
+      createSyncGist,
+      runCloudSyncNow,
       getNearestCuePreview,
       getActiveCues,
       getActiveSubtitle,
