@@ -1,17 +1,21 @@
 package ai.substream.android
 
+import ai.substream.android.accessibility.CaptionBridgeAccessibilityService
 import ai.substream.android.data.AppSettings
+import ai.substream.android.data.CaptureSource
 import ai.substream.android.data.EngineMode
 import ai.substream.android.data.OverlayPosition
 import ai.substream.android.data.SettingsStore
 import ai.substream.android.data.SubtitleMode
 import ai.substream.android.data.TranslationDisplayMode
 import ai.substream.android.data.TranslationMode
+import ai.substream.android.service.CaptureRuntimeState
 import ai.substream.android.service.CaptureService
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -56,6 +60,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +77,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 
 private val AppBackground = Color(0xFF020605)
@@ -78,7 +87,6 @@ private val PanelBackground = Color(0xFF08100F)
 private val CardBackground = Color(0xFF0D1715)
 private val CardBackgroundStrong = Color(0xFF101D19)
 private val Stroke = Color(0xFF20332E)
-private val StrokeStrong = Color(0xFF2C453D)
 private val Accent = Color(0xFF35DF86)
 private val Warning = Color(0xFFFFB31A)
 private val Danger = Color(0xFFFF6B6B)
@@ -93,41 +101,109 @@ class MainActivity : ComponentActivity() {
         setContent {
             val activity = this@MainActivity
             val scope = rememberCoroutineScope()
+            val lifecycleOwner = LocalLifecycleOwner.current
             val settings by store.settings.collectAsState(initial = AppSettings())
-            var status by remember { mutableStateOf("Ready") }
-            var isCapturing by remember { mutableStateOf(false) }
+            val runtimeState by CaptureRuntimeState.state.collectAsState()
+
+            var overlayAllowed by remember { mutableStateOf(Settings.canDrawOverlays(activity)) }
+            var recordAllowed by remember { mutableStateOf(activity.hasPermission(Manifest.permission.RECORD_AUDIO)) }
+            var accessibilityAllowed by remember {
+                mutableStateOf(CaptionBridgeAccessibilityService.isServiceEnabled(activity))
+            }
+            var uiHint by remember { mutableStateOf<String?>(null) }
+
+            fun refreshPermissions() {
+                overlayAllowed = Settings.canDrawOverlays(activity)
+                recordAllowed = activity.hasPermission(Manifest.permission.RECORD_AUDIO)
+                accessibilityAllowed = CaptionBridgeAccessibilityService.isServiceEnabled(activity)
+            }
+
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        refreshPermissions()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            LaunchedEffect(runtimeState.statusMessage, runtimeState.isRunning) {
+                uiHint = null
+            }
 
             val mediaProjectionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.StartActivityForResult(),
             ) { result ->
                 val data = result.data
                 if (result.resultCode == Activity.RESULT_OK && data != null) {
+                    CaptureRuntimeState.stopBridge()
                     CaptureService.start(activity, settings, result.resultCode, data)
-                    isCapturing = true
-                    status = "Capture started"
+                    uiHint = "Starting phone audio capture..."
                 } else {
-                    status = "Screen audio permission was cancelled."
+                    uiHint = "Screen audio permission was cancelled."
                 }
             }
 
             val recordPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission(),
             ) { granted ->
-                status = if (granted) "Microphone permission granted. Start again." else "RECORD_AUDIO is required."
+                refreshPermissions()
+                uiHint = if (granted) "Microphone permission granted. Tap Start Captions again." else "RECORD_AUDIO is required."
             }
 
             val notificationPermissionLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission(),
             ) { granted ->
-                status = if (granted) "Notification permission granted. Start again." else "Notification permission denied."
+                refreshPermissions()
+                uiHint = if (granted) "Notification permission granted. Tap Start Captions again." else "Notification permission denied."
             }
 
             fun save(next: AppSettings) {
                 scope.launch { store.save(next) }
+                if (runtimeState.bridgeEnabledByUser) {
+                    CaptureRuntimeState.updateBridgeSettings(next)
+                }
+            }
+
+            fun openOverlaySettings() {
+                activity.startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:${activity.packageName}"),
+                    ),
+                )
+            }
+
+            fun openAccessibilitySettings() {
+                activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
 
             fun start() {
-                if (!activity.hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                refreshPermissions()
+
+                if (!overlayAllowed) {
+                    uiHint = "Allow display over other apps, then tap Start Captions again."
+                    openOverlaySettings()
+                    return
+                }
+
+                if (settings.captureSource == CaptureSource.CaptionBridge) {
+                    if (!accessibilityAllowed) {
+                        uiHint = "Enable Sub Stream AI Caption Bridge in Accessibility settings, then return and tap Start."
+                        openAccessibilitySettings()
+                        return
+                    }
+                    if (settings.normalizedTranslateUrl() == null) {
+                        uiHint = "Set a valid Backend URL in Advanced Settings (ws://<PC-LAN-IP>:8765/ws)."
+                        return
+                    }
+                    CaptureService.stop(activity)
+                    CaptureRuntimeState.startBridge(settings)
+                    return
+                }
+
+                if (!recordAllowed) {
                     recordPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     return
                 }
@@ -139,42 +215,49 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
-                if (!Settings.canDrawOverlays(activity)) {
-                    status = "Allow display over other apps, then start again."
-                    activity.startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${activity.packageName}"),
-                        ),
-                    )
+                if (settings.engine != EngineMode.LocalWhisper && settings.normalizedWebSocketUrl() == null) {
+                    uiHint = "Set a valid Backend URL in Advanced Settings (ws://<PC-LAN-IP>:8765/ws)."
+                    return
+                }
+
+                if (settings.captureSource == CaptureSource.Microphone) {
+                    CaptureRuntimeState.stopBridge()
+                    CaptureService.start(activity, settings)
+                    uiHint = "Starting microphone capture..."
                     return
                 }
 
                 val projectionManager = activity.getSystemService(MediaProjectionManager::class.java)
-                mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+                val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    projectionManager.createScreenCaptureIntent(
+                        MediaProjectionConfig.createConfigForDefaultDisplay(),
+                    )
+                } else {
+                    projectionManager.createScreenCaptureIntent()
+                }
+                mediaProjectionLauncher.launch(captureIntent)
+            }
+
+            fun stop() {
+                CaptureService.stop(activity)
+                CaptureRuntimeState.stopBridge()
+                uiHint = null
             }
 
             SubStreamScreen(
                 settings = settings,
-                status = status,
-                isCapturing = isCapturing,
-                overlayAllowed = Settings.canDrawOverlays(activity),
-                recordAllowed = activity.hasPermission(Manifest.permission.RECORD_AUDIO),
+                status = uiHint ?: runtimeState.statusMessage,
+                lastError = runtimeState.lastError,
+                isCapturing = runtimeState.isRunning,
+                activeSource = runtimeState.activeSource,
+                overlayAllowed = overlayAllowed,
+                recordAllowed = recordAllowed,
+                accessibilityAllowed = accessibilityAllowed,
                 onSettingsChange = ::save,
                 onStart = ::start,
-                onStop = {
-                    CaptureService.stop(activity)
-                    isCapturing = false
-                    status = "Capture stopped"
-                },
-                onOpenOverlaySettings = {
-                    activity.startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${activity.packageName}"),
-                        ),
-                    )
-                },
+                onStop = ::stop,
+                onOpenOverlaySettings = ::openOverlaySettings,
+                onOpenAccessibilitySettings = ::openAccessibilitySettings,
             )
         }
     }
@@ -188,13 +271,17 @@ class MainActivity : ComponentActivity() {
 private fun SubStreamScreen(
     settings: AppSettings,
     status: String,
+    lastError: String?,
     isCapturing: Boolean,
+    activeSource: CaptureSource?,
     overlayAllowed: Boolean,
     recordAllowed: Boolean,
+    accessibilityAllowed: Boolean,
     onSettingsChange: (AppSettings) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
 ) {
     var advancedOpen by remember { mutableStateOf(false) }
 
@@ -231,15 +318,19 @@ private fun SubStreamScreen(
                         MainSettingsPanel(
                             settings = settings,
                             status = status,
+                            lastError = lastError,
                             isCapturing = isCapturing,
+                            activeSource = activeSource,
                             overlayAllowed = overlayAllowed,
                             recordAllowed = recordAllowed,
+                            accessibilityAllowed = accessibilityAllowed,
                             compact = true,
                             advancedOpen = advancedOpen,
                             onSettingsChange = onSettingsChange,
                             onStart = onStart,
                             onStop = onStop,
                             onOpenOverlaySettings = onOpenOverlaySettings,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                             onAdvancedClick = { advancedOpen = !advancedOpen },
                         )
                         if (advancedOpen) {
@@ -263,15 +354,19 @@ private fun SubStreamScreen(
                         MainSettingsPanel(
                             settings = settings,
                             status = status,
+                            lastError = lastError,
                             isCapturing = isCapturing,
+                            activeSource = activeSource,
                             overlayAllowed = overlayAllowed,
                             recordAllowed = recordAllowed,
+                            accessibilityAllowed = accessibilityAllowed,
                             compact = false,
                             advancedOpen = advancedOpen,
                             onSettingsChange = onSettingsChange,
                             onStart = onStart,
                             onStop = onStop,
                             onOpenOverlaySettings = onOpenOverlaySettings,
+                            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                             onAdvancedClick = { advancedOpen = !advancedOpen },
                             modifier = Modifier.widthIn(max = 540.dp).weight(1f),
                         )
@@ -295,29 +390,48 @@ private fun SubStreamScreen(
 private fun MainSettingsPanel(
     settings: AppSettings,
     status: String,
+    lastError: String?,
     isCapturing: Boolean,
+    activeSource: CaptureSource?,
     overlayAllowed: Boolean,
     recordAllowed: Boolean,
+    accessibilityAllowed: Boolean,
     compact: Boolean,
     advancedOpen: Boolean,
     onSettingsChange: (AppSettings) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onAdvancedClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val pillText = if (isCapturing) {
+        when (activeSource) {
+            CaptureSource.Microphone -> "Live (Mic)"
+            CaptureSource.CaptionBridge -> "Live (Bridge)"
+            else -> "Live"
+        }
+    } else {
+        "Ready"
+    }
+
     PanelSurface(modifier) {
-        AppHeader(status = if (isCapturing) "Live" else "Ready")
+        AppHeader(status = pillText)
         HeroCard(
+            settings = settings,
             status = status,
+            lastError = lastError,
             isCapturing = isCapturing,
             recordAllowed = recordAllowed,
             overlayAllowed = overlayAllowed,
+            accessibilityAllowed = accessibilityAllowed,
             onStart = onStart,
             onStop = onStop,
             onOpenOverlaySettings = onOpenOverlaySettings,
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
         )
+        CaptureSourceCard(settings, compact, onSettingsChange)
         LanguagesCard(settings, compact, onSettingsChange)
         CaptionDisplayCard(settings, compact, onSettingsChange)
         AdvancedSummary(open = advancedOpen, onClick = onAdvancedClick)
@@ -398,15 +512,26 @@ private fun AppHeader(status: String) {
 
 @Composable
 private fun HeroCard(
+    settings: AppSettings,
     status: String,
+    lastError: String?,
     isCapturing: Boolean,
     recordAllowed: Boolean,
     overlayAllowed: Boolean,
+    accessibilityAllowed: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
 ) {
-    PanelCard(borderColor = Color(0xFF19834C)) {
+    val permissionsReady = when (settings.captureSource) {
+        CaptureSource.CaptionBridge -> overlayAllowed && accessibilityAllowed
+        CaptureSource.PhoneAudio,
+        CaptureSource.Microphone -> overlayAllowed && recordAllowed
+    }
+    val hasError = !lastError.isNullOrBlank() && !isCapturing
+
+    PanelCard(borderColor = if (hasError) Danger else Color(0xFF19834C)) {
         Button(
             onClick = if (isCapturing) onStop else onStart,
             colors = ButtonDefaults.buttonColors(
@@ -428,12 +553,21 @@ private fun HeroCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    if (recordAllowed && overlayAllowed) "Ready for live captions" else "Permission required",
-                    color = if (recordAllowed && overlayAllowed) Accent else Warning,
+                    when {
+                        hasError -> "Capture error"
+                        isCapturing -> "Live captions active"
+                        permissionsReady -> "Ready for live captions"
+                        else -> "Permission required"
+                    },
+                    color = when {
+                        hasError -> Danger
+                        permissionsReady || isCapturing -> Accent
+                        else -> Warning
+                    },
                     fontWeight = FontWeight.Black,
                     style = MaterialTheme.typography.titleMedium,
                 )
-                Text(status, color = TextMuted)
+                Text(status, color = if (hasError) Danger else TextMuted)
             }
             if (!overlayAllowed) {
                 OutlinedButton(
@@ -443,13 +577,56 @@ private fun HeroCard(
                 ) {
                     Text("Overlay")
                 }
+            } else if (settings.captureSource == CaptureSource.CaptionBridge && !accessibilityAllowed) {
+                OutlinedButton(
+                    onClick = onOpenAccessibilitySettings,
+                    border = BorderStroke(1.dp, Warning),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Warning),
+                ) {
+                    Text("Accessibility")
+                }
             }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            PermissionChip("Record audio", recordAllowed)
             PermissionChip("Overlay", overlayAllowed)
+            if (settings.captureSource == CaptureSource.CaptionBridge) {
+                PermissionChip("Accessibility", accessibilityAllowed)
+            } else {
+                PermissionChip("Record audio", recordAllowed)
+            }
         }
+    }
+}
+
+@Composable
+private fun CaptureSourceCard(
+    settings: AppSettings,
+    compact: Boolean,
+    onSettingsChange: (AppSettings) -> Unit,
+) {
+    PanelCard {
+        SectionTitle("IN", "Capture Source")
+        ResponsiveRow(compact) {
+            ChoiceChip("Phone Audio", settings.captureSource == CaptureSource.PhoneAudio) {
+                onSettingsChange(settings.copy(captureSource = CaptureSource.PhoneAudio))
+            }
+            ChoiceChip("Microphone", settings.captureSource == CaptureSource.Microphone) {
+                onSettingsChange(settings.copy(captureSource = CaptureSource.Microphone))
+            }
+            ChoiceChip("Caption Bridge", settings.captureSource == CaptureSource.CaptionBridge) {
+                onSettingsChange(settings.copy(captureSource = CaptureSource.CaptionBridge))
+            }
+        }
+        val description = when (settings.captureSource) {
+            CaptureSource.PhoneAudio ->
+                "Captures internal app audio via Android screen capture (fixed for Samsung One UI 7/8 with safe sample-rate resampling)."
+            CaptureSource.Microphone ->
+                "Listens through the device microphone with no screen-capture prompt. Works even when streaming apps or DRM block internal capture."
+            CaptureSource.CaptionBridge ->
+                "Translates live captions displayed by Samsung Voice Captioning or Android Live Caption via Accessibility Service. Works on DRM apps too. If sideloaded on One UI, allow Restricted Settings in App Info first."
+        }
+        Text(description, color = TextMuted)
     }
 }
 
@@ -556,7 +733,11 @@ private fun EngineCard(
             ChoiceChip("Local Whisper", settings.engine == EngineMode.LocalWhisper) {
                 onSettingsChange(settings.copy(engine = EngineMode.LocalWhisper))
             }
+            ChoiceChip("Auto fallback to Mic", settings.autoMicFallback) {
+                onSettingsChange(settings.copy(autoMicFallback = !settings.autoMicFallback))
+            }
         }
+        Text("When enabled, Phone Audio automatically falls back to Microphone if One UI or an app blocks internal audio.", color = TextMuted)
     }
 }
 

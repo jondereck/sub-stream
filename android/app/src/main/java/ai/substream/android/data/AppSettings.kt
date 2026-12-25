@@ -1,5 +1,17 @@
 package ai.substream.android.data
 
+import java.net.URI
+
+enum class CaptureSource(val wireValue: String) {
+    PhoneAudio("phone_audio"),
+    Microphone("microphone"),
+    CaptionBridge("caption_bridge");
+
+    companion object {
+        fun fromWire(value: String?) = entries.firstOrNull { it.wireValue == value } ?: PhoneAudio
+    }
+}
+
 enum class EngineMode(val wireValue: String) {
     CloudRealtime("cloud-realtime"),
     RealtimeTranslate("realtime-translate"),
@@ -90,6 +102,8 @@ data class CaptionUpdate(
 )
 
 data class AppSettings(
+    val captureSource: CaptureSource = CaptureSource.PhoneAudio,
+    val autoMicFallback: Boolean = true,
     val engine: EngineMode = EngineMode.CloudRealtime,
     val backendUrl: String = "ws://192.168.1.10:8765/ws",
     val mobileToken: String = "",
@@ -104,6 +118,50 @@ data class AppSettings(
     val translationGraceMs: Long = 200L,
     val translationMode: TranslationMode = TranslationMode.Auto,
 ) {
+    fun normalizedWebSocketUrl(): String? {
+        val raw = backendUrl.trim()
+        if (raw.isEmpty() || raw.any { it.isWhitespace() }) return null
+
+        val withScheme = when {
+            raw.startsWith("ws://", ignoreCase = true) -> "ws://" + raw.substring(5)
+            raw.startsWith("wss://", ignoreCase = true) -> "wss://" + raw.substring(6)
+            raw.startsWith("http://", ignoreCase = true) -> "ws://" + raw.substring(7)
+            raw.startsWith("https://", ignoreCase = true) -> "wss://" + raw.substring(8)
+            raw.contains("://") -> return null
+            else -> "ws://$raw"
+        }
+
+        val parsed = runCatching { URI(withScheme) }.getOrNull() ?: return null
+        val host = parsed.host?.takeIf { it.isNotBlank() } ?: return null
+        val scheme = parsed.scheme?.lowercase() ?: return null
+        if (scheme != "ws" && scheme != "wss") return null
+
+        val rawPath = parsed.rawPath.orEmpty()
+        val normalizedPath = when {
+            rawPath.isBlank() || rawPath == "/" -> "/ws"
+            else -> rawPath
+        }
+        val portPart = if (parsed.port > 0) ":${parsed.port}" else ""
+        val queryPart = parsed.rawQuery?.let { "?$it" }.orEmpty()
+        return "$scheme://$host$portPart$normalizedPath$queryPart"
+    }
+
+    fun normalizedTranslateUrl(): String? {
+        val wsUrl = normalizedWebSocketUrl() ?: return null
+        val httpBase = when {
+            wsUrl.startsWith("wss://") -> "https://" + wsUrl.substring(6)
+            wsUrl.startsWith("ws://") -> "http://" + wsUrl.substring(5)
+            else -> return null
+        }
+        val withoutQuery = httpBase.substringBefore('?')
+        return when {
+            withoutQuery.endsWith("/translate") -> withoutQuery
+            withoutQuery.endsWith("/ws") -> withoutQuery.removeSuffix("/ws") + "/translate"
+            withoutQuery.endsWith("/") -> withoutQuery + "translate"
+            else -> "$withoutQuery/translate"
+        }
+    }
+
     val translateUrl: String
-        get() = backendUrl.replace(Regex("/ws$"), "/translate").replace("ws://", "http://").replace("wss://", "https://")
+        get() = normalizedTranslateUrl().orEmpty()
 }

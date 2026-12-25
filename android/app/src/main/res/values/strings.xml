@@ -2,4 +2,6 @@
     <string name="app_name">Sub Stream AI</string>
     <string name="capture_channel_name">Sub Stream AI capture</string>
     <string name="capture_notification">Listening for video audio</string>
+    <string name="caption_bridge_service_label">Sub Stream AI Caption Bridge</string>
+    <string name="caption_bridge_service_description">Reads live caption text from Samsung Voice Captioning or Android Live Caption and translates it in the Sub Stream AI overlay.</string>
 </resources>

@@ -30,7 +30,15 @@ class CloudRealtimeClient(
     fun connect(sampleRate: Int) {
         activeSampleRate = sampleRate
         chunkSeq = 0
-        val request = Request.Builder().url(settings.backendUrl).build()
+        val wsUrl = settings.normalizedWebSocketUrl()
+        if (wsUrl == null) {
+            onStatus("Invalid backend URL: ${settings.backendUrl}")
+            return
+        }
+        val request = runCatching { Request.Builder().url(wsUrl).build() }.getOrElse { err ->
+            onStatus("Invalid backend URL: ${err.message ?: settings.backendUrl}")
+            return
+        }
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val config = JSONObject()

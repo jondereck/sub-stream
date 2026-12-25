@@ -85,6 +85,7 @@ class LocalWhisperEngine(
             runCatching {
                 val translateToEnglish = settings.targetLang == "en"
                 val language = if (settings.sourceLang == "auto") "" else settings.sourceLang
+                val inferStartMs = System.currentTimeMillis()
                 val raw = withContext(Dispatchers.Default) {
                     synchronized(nativeLock) {
                         if (contextPtr == 0L) "" else NativeWhisperBridge
@@ -92,9 +93,11 @@ class LocalWhisperEngine(
                             .trim()
                     }
                 }
+                val inferMs = System.currentTimeMillis() - inferStartMs
                 if (raw.isBlank()) {
                     return@runCatching
                 }
+                Log.i(TAG, "whisper inferMs=$inferMs lang=${if (language.isEmpty()) "auto" else language} text=$raw")
 
                 val segmentId = "local:${++segmentSeq}"
                 val sourceEmittedAt = System.currentTimeMillis()

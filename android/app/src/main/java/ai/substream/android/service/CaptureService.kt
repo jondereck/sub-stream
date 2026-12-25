@@ -1,10 +1,12 @@
 package ai.substream.android.service
 
+import ai.substream.android.audio.MicrophoneAudioCapture
 import ai.substream.android.audio.PcmUtils
 import ai.substream.android.audio.PlaybackAudioCapture
 import ai.substream.android.data.AppSettings
 import ai.substream.android.data.CaptionStage
 import ai.substream.android.data.CaptionUpdate
+import ai.substream.android.data.CaptureSource
 import ai.substream.android.data.EngineMode
 import ai.substream.android.data.OverlayPosition
 import ai.substream.android.data.SubtitleMode
@@ -13,12 +15,16 @@ import ai.substream.android.data.TranslationMode
 import ai.substream.android.engine.LocalWhisperEngine
 import ai.substream.android.net.CloudRealtimeClient
 import ai.substream.android.overlay.CaptionOverlay
+import android.Manifest
+import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -27,6 +33,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,11 +45,14 @@ class CaptureService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var projection: MediaProjection? = null
-    private var capture: PlaybackAudioCapture? = null
+    private var playbackCapture: PlaybackAudioCapture? = null
+    private var micCapture: MicrophoneAudioCapture? = null
     private var overlay: CaptionOverlay? = null
     private var cloudClient: CloudRealtimeClient? = null
     private var localEngine: LocalWhisperEngine? = null
     private var activeSettings: AppSettings? = null
+    private var activeSource: CaptureSource = CaptureSource.PhoneAudio
+    private var isSessionActive = false
     private var activeCaption: ScheduledCaption? = null
     private val captionQueue = mutableListOf<ScheduledCaption>()
     private var renderLoopScheduled = false
@@ -53,13 +63,14 @@ class CaptureService : Service() {
         }
     }
     private var lastSilentStatusAt = 0L
+    private var lastSpeechAtMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopCapture()
+                stopCapture(statusAfterStop = "Capture stopped")
                 stopSelf()
             }
             ACTION_START -> startCapture(intent)
@@ -68,53 +79,74 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
-        stopCapture()
+        stopCapture(statusAfterStop = null)
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun startCapture(intent: Intent) {
-        stopCapture()
+        releaseActiveResources(stopProjection = true, hideOverlay = false)
         ensureNotificationChannel(this)
-        startForeground(NOTIFICATION_ID, buildNotification("Starting capture"))
+
+        val settings = intent.toSettings()
+        val requestedSource = when (settings.captureSource) {
+            CaptureSource.Microphone -> CaptureSource.Microphone
+            else -> CaptureSource.PhoneAudio
+        }
 
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData = intent.getParcelableExtraCompat<Intent>(EXTRA_RESULT_DATA)
-        if (resultCode == 0 || resultData == null) {
-            updateStatus("MediaProjection permission was not granted.")
-            stopSelf()
+        val hasProjectionGrant = resultCode == Activity.RESULT_OK && resultData != null
+
+        val initialSource = when {
+            requestedSource == CaptureSource.Microphone -> CaptureSource.Microphone
+            hasProjectionGrant -> CaptureSource.PhoneAudio
+            settings.autoMicFallback && hasRecordAudioPermission() -> CaptureSource.Microphone
+            else -> CaptureSource.PhoneAudio
+        }
+
+        val initialFgsType = foregroundTypeFor(initialSource)
+        val promoted = promoteToForeground("Starting capture", initialFgsType)
+        if (!promoted) {
+            failAndStop("Foreground service could not start on this Android version.")
             return
         }
 
-        val settings = intent.toSettings()
+        if (!hasRecordAudioPermission()) {
+            failAndStop("RECORD_AUDIO permission is required.")
+            return
+        }
+
+        if (initialSource == CaptureSource.PhoneAudio && !hasProjectionGrant) {
+            failAndStop("Screen audio capture permission was not granted.")
+            return
+        }
+
         activeSettings = settings
-        overlay = runCatching {
-            CaptionOverlay(this).also { it.show(settings) }
-        }.getOrElse {
-            updateStatus("Overlay permission is required for captions.")
-            stopSelf()
+        activeSource = initialSource
+        isSessionActive = true
+        lastSpeechAtMs = 0L
+        lastSilentStatusAt = 0L
+
+        val createdOverlay = overlay ?: CaptionOverlay(this)
+        val overlayShown = runCatching {
+            createdOverlay.show(settings)
+            true
+        }.getOrElse { err ->
+            Log.e(TAG, "CaptionOverlay.show failed", err)
+            false
+        }
+        if (!overlayShown) {
+            failAndStop("Overlay permission is required for captions.")
             return
         }
+        overlay = createdOverlay
+
+        CaptureRuntimeState.onServiceStarted(
+            source = initialSource,
+            status = "Starting ${settings.engine.wireValue}",
+        )
         updateStatus("Starting ${settings.engine.wireValue}")
-
-        val projectionManager = getSystemService(MediaProjectionManager::class.java)
-        projection = projectionManager.getMediaProjection(resultCode, resultData)?.also { mediaProjection ->
-            mediaProjection.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    updateStatus("Screen audio capture stopped.")
-                    projection = null
-                    stopCapture(stopProjection = false)
-                    stopSelf()
-                }
-            }, mainHandler)
-        }
-
-        val activeProjection = projection
-        if (activeProjection == null) {
-            updateStatus("MediaProjection could not start.")
-            stopSelf()
-            return
-        }
 
         val captureSampleRate = when (settings.engine) {
             EngineMode.CloudRealtime,
@@ -122,48 +154,249 @@ class CaptureService : Service() {
             EngineMode.LocalWhisper -> PcmUtils.SAMPLE_RATE
         }
 
-        when (settings.engine) {
-            EngineMode.CloudRealtime,
-            EngineMode.RealtimeTranslate -> {
-                cloudClient = CloudRealtimeClient(
-                    settings = settings,
-                    onCaption = ::updateCaption,
-                    onStatus = ::updateStatus,
-                ).also { it.connect(captureSampleRate) }
-            }
-            EngineMode.LocalWhisper -> {
-                localEngine = LocalWhisperEngine(
-                    context = this,
-                    settings = settings,
-                    onCaption = ::updateCaption,
-                    onStatus = ::updateStatus,
-                ).also { it.start() }
-            }
+        if (!startTranscriptionEngine(settings, captureSampleRate)) {
+            return
         }
 
-        capture = PlaybackAudioCapture(activeProjection, captureSampleRate).also { audioCapture ->
-            audioCapture.start(
-                scope = serviceScope,
-                onAudio = audio@ { bytes, capturedAtMs ->
-                    if (PcmUtils.rms(bytes) < SILENCE_RMS) {
-                        maybeShowSilentStatus()
-                        clearCaptionIfSafe()
-                        return@audio
-                    }
-                    when (settings.engine) {
-                        EngineMode.CloudRealtime,
-                        EngineMode.RealtimeTranslate -> cloudClient?.sendPcm16(bytes, capturedAtMs)
-                        EngineMode.LocalWhisper -> localEngine?.acceptPcm(bytes)
-                    }
-                },
-                onStatus = ::updateStatus,
-            )
+        if (initialSource == CaptureSource.Microphone) {
+            startMicrophoneCapture(settings, captureSampleRate)
+        } else {
+            startPhoneAudioCapture(settings, captureSampleRate, resultCode, resultData!!)
         }
     }
 
-    private fun stopCapture(stopProjection: Boolean = true) {
-        capture?.stop()
-        capture = null
+    private fun startTranscriptionEngine(settings: AppSettings, captureSampleRate: Int): Boolean {
+        return when (settings.engine) {
+            EngineMode.CloudRealtime,
+            EngineMode.RealtimeTranslate -> {
+                if (settings.normalizedWebSocketUrl() == null) {
+                    failAndStop("Invalid backend URL. Use ws://<PC-LAN-IP>:8765/ws")
+                    return false
+                }
+                runCatching {
+                    cloudClient = CloudRealtimeClient(
+                        settings = settings,
+                        onCaption = ::updateCaption,
+                        onStatus = ::updateStatus,
+                    ).also { it.connect(captureSampleRate) }
+                    true
+                }.getOrElse { err ->
+                    Log.e(TAG, "CloudRealtimeClient failed to start", err)
+                    failAndStop("Backend connection failed: ${err.message ?: err.javaClass.simpleName}")
+                    false
+                }
+            }
+            EngineMode.LocalWhisper -> {
+                runCatching {
+                    localEngine = LocalWhisperEngine(
+                        context = this,
+                        settings = settings,
+                        onCaption = ::updateCaption,
+                        onStatus = ::updateStatus,
+                    ).also { it.start() }
+                    true
+                }.getOrElse { err ->
+                    Log.e(TAG, "LocalWhisperEngine failed to start", err)
+                    failAndStop("Local Whisper failed: ${err.message ?: err.javaClass.simpleName}")
+                    false
+                }
+            }
+        }
+    }
+
+    private fun startPhoneAudioCapture(
+        settings: AppSettings,
+        captureSampleRate: Int,
+        resultCode: Int,
+        resultData: Intent,
+    ) {
+        val projectionManager = getSystemService(MediaProjectionManager::class.java)
+        val obtainedProjection = runCatching {
+            projectionManager.getMediaProjection(resultCode, resultData)
+        }.getOrElse { err ->
+            Log.e(TAG, "getMediaProjection threw", err)
+            if (settings.autoMicFallback) {
+                fallbackToMicrophone(
+                    settings = settings,
+                    captureSampleRate = captureSampleRate,
+                    reason = "Phone audio unavailable (${err.javaClass.simpleName}); switched to microphone.",
+                )
+            } else {
+                failAndStop("MediaProjection failed: ${err.message ?: err.javaClass.simpleName}")
+            }
+            return
+        }
+
+        if (obtainedProjection == null) {
+            if (settings.autoMicFallback) {
+                fallbackToMicrophone(
+                    settings = settings,
+                    captureSampleRate = captureSampleRate,
+                    reason = "MediaProjection returned null; switched to microphone.",
+                )
+            } else {
+                failAndStop("MediaProjection could not start.")
+            }
+            return
+        }
+
+        obtainedProjection.registerCallback(
+            object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (!isSessionActive || activeSource != CaptureSource.PhoneAudio) return
+                    Log.i(TAG, "MediaProjection onStop callback")
+                    projection = null
+                    stopCapture(stopProjection = false, statusAfterStop = "Screen audio capture stopped.")
+                    stopSelf()
+                }
+            },
+            mainHandler,
+        )
+        projection = obtainedProjection
+
+        val audioCapture = PlaybackAudioCapture(obtainedProjection, captureSampleRate)
+        val result = audioCapture.start(
+            scope = serviceScope,
+            onAudio = { bytes, capturedAtMs -> handleCapturedAudio(settings, bytes, capturedAtMs) },
+            onStatus = ::updateStatus,
+            onFailure = { reason ->
+                mainHandler.post {
+                    if (!isSessionActive) return@post
+                    if (settings.autoMicFallback) {
+                        fallbackToMicrophone(settings, captureSampleRate, "$reason Switching to microphone.")
+                    } else {
+                        failAndStop(reason)
+                    }
+                }
+            },
+        )
+
+        if (result.isSuccess) {
+            playbackCapture = audioCapture
+            CaptureRuntimeState.onServiceStarted(CaptureSource.PhoneAudio, "Capturing phone audio")
+        } else {
+            audioCapture.stop()
+            val errorMsg = result.exceptionOrNull()?.message ?: "Phone audio capture failed to initialize."
+            if (settings.autoMicFallback) {
+                fallbackToMicrophone(
+                    settings = settings,
+                    captureSampleRate = captureSampleRate,
+                    reason = "$errorMsg Switched to microphone.",
+                )
+            } else {
+                failAndStop(errorMsg)
+            }
+        }
+    }
+
+    private fun fallbackToMicrophone(
+        settings: AppSettings,
+        captureSampleRate: Int,
+        reason: String,
+    ) {
+        Log.w(TAG, "Falling back to microphone: $reason")
+        playbackCapture?.stop()
+        playbackCapture = null
+        projection?.runCatching { stop() }
+        projection = null
+
+        activeSource = CaptureSource.Microphone
+        if (!promoteToForeground(reason, foregroundTypeFor(CaptureSource.Microphone))) {
+            failAndStop("Microphone fallback could not promote foreground service.")
+            return
+        }
+        updateStatus(reason)
+        startMicrophoneCapture(settings, captureSampleRate)
+    }
+
+    private fun startMicrophoneCapture(settings: AppSettings, captureSampleRate: Int) {
+        val capture = MicrophoneAudioCapture(captureSampleRate)
+        val result = capture.start(
+            scope = serviceScope,
+            onAudio = { bytes, capturedAtMs -> handleCapturedAudio(settings, bytes, capturedAtMs) },
+            onStatus = ::updateStatus,
+            onFailure = { reason ->
+                mainHandler.post {
+                    if (isSessionActive) failAndStop(reason)
+                }
+            },
+        )
+        if (result.isSuccess) {
+            micCapture = capture
+            activeSource = CaptureSource.Microphone
+            CaptureRuntimeState.onServiceStarted(CaptureSource.Microphone, "Listening via microphone")
+        } else {
+            capture.stop()
+            failAndStop(result.exceptionOrNull()?.message ?: "Microphone capture failed.")
+        }
+    }
+
+    private fun handleCapturedAudio(settings: AppSettings, bytes: ByteArray, capturedAtMs: Long) {
+        if (!isSessionActive) return
+        val rms = PcmUtils.rms(bytes)
+        val isSilent = rms < SILENCE_RMS
+
+        if (!isSilent) {
+            lastSpeechAtMs = capturedAtMs
+        }
+
+        val msSinceSpeech = if (lastSpeechAtMs == 0L) Long.MAX_VALUE else capturedAtMs - lastSpeechAtMs
+
+        when (settings.engine) {
+            EngineMode.CloudRealtime,
+            EngineMode.RealtimeTranslate -> {
+                if (!isSilent || msSinceSpeech <= VAD_SILENCE_TAIL_MS) {
+                    cloudClient?.sendPcm16(bytes, capturedAtMs)
+                }
+            }
+            EngineMode.LocalWhisper -> {
+                if (!isSilent || msSinceSpeech <= LOCAL_SPEECH_TAIL_MS) {
+                    localEngine?.acceptPcm(bytes)
+                }
+            }
+        }
+
+        if (isSilent && msSinceSpeech > SILENT_STATUS_THRESHOLD_MS) {
+            maybeShowSilentStatus()
+            clearCaptionIfSafe()
+        }
+    }
+
+    private fun promoteToForeground(status: String, fgsType: Int): Boolean {
+        return runCatching {
+            val notification = buildNotification(status)
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            true
+        }.getOrElse { err ->
+            Log.e(TAG, "ServiceCompat.startForeground failed for type=$fgsType", err)
+            false
+        }
+    }
+
+    private fun foregroundTypeFor(source: CaptureSource): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            when (source) {
+                CaptureSource.Microphone -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                CaptureSource.PhoneAudio,
+                CaptureSource.CaptionBridge -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+        } else {
+            0
+        }
+    }
+
+    private fun failAndStop(reason: String) {
+        Log.e(TAG, "Stopping CaptureService with error: $reason")
+        CaptureRuntimeState.onServiceError(reason)
+        stopCapture(stopProjection = true, statusAfterStop = null)
+        stopSelf()
+    }
+
+    private fun releaseActiveResources(stopProjection: Boolean, hideOverlay: Boolean) {
+        playbackCapture?.stop()
+        playbackCapture = null
+        micCapture?.stop()
+        micCapture = null
         cloudClient?.close()
         cloudClient = null
         localEngine?.close()
@@ -172,26 +405,47 @@ class CaptureService : Service() {
         renderLoopScheduled = false
         activeCaption = null
         captionQueue.clear()
-        activeSettings = null
         if (stopProjection) {
             projection?.runCatching { stop() }
         }
         projection = null
-        overlay?.hide()
-        overlay = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (hideOverlay) {
+            overlay?.hide()
+            overlay = null
+        }
+    }
+
+    private fun stopCapture(
+        stopProjection: Boolean = true,
+        statusAfterStop: String? = "Capture stopped",
+    ) {
+        isSessionActive = false
+        activeSettings = null
+        releaseActiveResources(stopProjection = stopProjection, hideOverlay = true)
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        if (statusAfterStop != null) {
+            CaptureRuntimeState.onServiceStopped(statusAfterStop)
+        }
     }
 
     private fun maybeShowSilentStatus() {
         val now = System.currentTimeMillis()
-        if (now - lastSilentStatusAt > 2_500) {
+        if (now - lastSilentStatusAt > 4_000) {
             lastSilentStatusAt = now
-            updateStatus("No capturable audio. The video may be paused, silent, or blocked.")
+            val msg = if (activeSource == CaptureSource.Microphone) {
+                "Listening via microphone — waiting for speech."
+            } else {
+                "No capturable phone audio. Video may be paused, silent, or DRM-blocked (try Mic or Caption Bridge)."
+            }
+            updateStatus(msg)
         }
     }
 
     private fun updateCaption(update: CaptionUpdate) {
-        mainHandler.post { enqueueCaptionUpdate(update) }
+        mainHandler.post {
+            if (!isSessionActive) return@post
+            enqueueCaptionUpdate(update)
+        }
     }
 
     private fun enqueueCaptionUpdate(update: CaptionUpdate) {
@@ -251,32 +505,47 @@ class CaptureService : Service() {
     }
 
     private fun renderScheduledCaption() {
+        if (!isSessionActive) return
         val now = System.currentTimeMillis()
-        while (activeCaption == null && captionQueue.isNotEmpty() && now >= captionQueue.first().showAtMs) {
-            activeCaption = captionQueue.removeAt(0)
+        val current = activeCaption
+        if (current != null && captionQueue.isNotEmpty() && now >= captionQueue.first().showAtMs) {
+            val latestReady = captionQueue.lastOrNull { now >= it.showAtMs }
+            if (latestReady != null && latestReady.segmentId != current.segmentId) {
+                captionQueue.removeAll { it.showAtMs <= latestReady.showAtMs }
+                activeCaption = latestReady
+            }
+        } else {
+            while (activeCaption == null && captionQueue.isNotEmpty() && now >= captionQueue.first().showAtMs) {
+                val next = captionQueue.removeAt(0)
+                if (captionQueue.isNotEmpty() && now >= captionQueue.first().showAtMs) {
+                    continue
+                }
+                activeCaption = next
+            }
         }
 
-        val current = activeCaption
-        if (current == null) {
+        val active = activeCaption
+        if (active == null) {
             if (captionQueue.isNotEmpty()) scheduleCaptionRender()
             return
         }
 
-        val replacement = current.pendingReplacement
-        if (replacement != null && now >= current.replaceAtMs) {
-            replacement.actualShowAtMs = current.actualShowAtMs
+        val replacement = active.pendingReplacement
+        if (replacement != null && now >= active.replaceAtMs) {
+            replacement.actualShowAtMs = active.actualShowAtMs
             activeCaption = replacement
             renderScheduledCaption()
             return
         }
 
-        if (now >= current.showAtMs && current.actualShowAtMs == null) {
-            current.actualShowAtMs = now
+        if (now >= active.showAtMs && active.actualShowAtMs == null) {
+            active.actualShowAtMs = now
         }
-        val actualShowAt = current.actualShowAtMs ?: current.showAtMs
-        val hideAt = maxOf(current.segmentEndMs, actualShowAt + current.minVisibleMs)
-        if (now >= current.showAtMs && now < hideAt) {
-            overlay?.updateCaption(current.text)
+        val actualShowAt = active.actualShowAtMs ?: active.showAtMs
+        val hideAt = maxOf(active.segmentEndMs, actualShowAt + active.minVisibleMs)
+        if (now >= active.showAtMs && now < hideAt) {
+            overlay?.updateCaption(active.text)
+            CaptureRuntimeState.onCaptionDisplayed(active.text)
             scheduleCaptionRender()
             return
         }
@@ -291,13 +560,14 @@ class CaptureService : Service() {
     }
 
     private fun scheduleCaptionRender() {
-        if (renderLoopScheduled) return
+        if (renderLoopScheduled || !isSessionActive) return
         renderLoopScheduled = true
         mainHandler.postDelayed(renderCaptionRunnable, CAPTION_RENDER_INTERVAL_MS)
     }
 
     private fun clearCaptionIfSafe() {
         mainHandler.post {
+            if (!isSessionActive) return@post
             if (activeCaption == null && captionQueue.isEmpty()) {
                 overlay?.updateCaption("")
             }
@@ -306,10 +576,19 @@ class CaptureService : Service() {
 
     private fun updateStatus(status: String) {
         mainHandler.post {
+            if (!isSessionActive) return@post
+            CaptureRuntimeState.onStatusUpdate(status)
             overlay?.updateStatus(status)
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIFICATION_ID, buildNotification(status))
+            runCatching {
+                val manager = getSystemService(NotificationManager::class.java)
+                manager.notify(NOTIFICATION_ID, buildNotification(status))
+            }
         }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
     }
 
     private fun buildNotification(status: String) = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -331,6 +610,8 @@ class CaptureService : Service() {
 
     private fun Intent.toSettings(): AppSettings {
         return AppSettings(
+            captureSource = CaptureSource.fromWire(getStringExtra(EXTRA_CAPTURE_SOURCE)),
+            autoMicFallback = getBooleanExtra(EXTRA_AUTO_MIC_FALLBACK, true),
             engine = EngineMode.fromWire(getStringExtra(EXTRA_ENGINE)),
             backendUrl = getStringExtra(EXTRA_BACKEND_URL) ?: AppSettings().backendUrl,
             mobileToken = getStringExtra(EXTRA_MOBILE_TOKEN) ?: "",
@@ -362,12 +643,17 @@ class CaptureService : Service() {
 
         private const val CHANNEL_ID = "substream_capture"
         private const val NOTIFICATION_ID = 7104
-        private const val SILENCE_RMS = 0.005f
+        private const val SILENCE_RMS = 0.004f
+        private const val VAD_SILENCE_TAIL_MS = 1_600L
+        private const val LOCAL_SPEECH_TAIL_MS = 600L
+        private const val SILENT_STATUS_THRESHOLD_MS = 4_000L
         private const val CAPTION_RENDER_INTERVAL_MS = 50L
         private const val MAX_CAPTION_QUEUE_ITEMS = 80
 
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_RESULT_DATA = "result_data"
+        private const val EXTRA_CAPTURE_SOURCE = "capture_source"
+        private const val EXTRA_AUTO_MIC_FALLBACK = "auto_mic_fallback"
         private const val EXTRA_ENGINE = "engine"
         private const val EXTRA_BACKEND_URL = "backend_url"
         private const val EXTRA_MOBILE_TOKEN = "mobile_token"
@@ -397,14 +683,15 @@ class CaptureService : Service() {
         fun start(
             context: Context,
             settings: AppSettings,
-            resultCode: Int,
-            resultData: Intent,
+            resultCode: Int = 0,
+            resultData: Intent? = null,
         ) {
             ensureNotificationChannel(context)
             val intent = Intent(context, CaptureService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
-                .putExtra(EXTRA_RESULT_DATA, resultData)
+                .putExtra(EXTRA_CAPTURE_SOURCE, settings.captureSource.wireValue)
+                .putExtra(EXTRA_AUTO_MIC_FALLBACK, settings.autoMicFallback)
                 .putExtra(EXTRA_ENGINE, settings.engine.wireValue)
                 .putExtra(EXTRA_BACKEND_URL, settings.backendUrl)
                 .putExtra(EXTRA_MOBILE_TOKEN, settings.mobileToken)
@@ -418,11 +705,16 @@ class CaptureService : Service() {
                 .putExtra(EXTRA_TRANSLATION_DISPLAY_MODE, settings.translationDisplayMode.wireValue)
                 .putExtra(EXTRA_TRANSLATION_GRACE_MS, settings.translationGraceMs)
                 .putExtra(EXTRA_TRANSLATION_MODE, settings.translationMode.wireValue)
+            if (resultData != null) {
+                intent.putExtra(EXTRA_RESULT_DATA, resultData)
+            }
             ContextCompat.startForegroundService(context, intent)
         }
 
         fun stop(context: Context) {
-            context.startService(Intent(context, CaptureService::class.java).setAction(ACTION_STOP))
+            runCatching {
+                context.startService(Intent(context, CaptureService::class.java).setAction(ACTION_STOP))
+            }
         }
     }
 }

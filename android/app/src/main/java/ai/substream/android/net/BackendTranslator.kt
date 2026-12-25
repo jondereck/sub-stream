@@ -27,8 +27,11 @@ class BackendTranslator(private val settings: AppSettings) {
             .put("token", settings.mobileToken)
             .toString()
 
+        val translateEndpoint = settings.normalizedTranslateUrl()
+            ?: throw IllegalStateException("Invalid backend URL: ${settings.backendUrl}")
+
         val request = Request.Builder()
-            .url(settings.translateUrl)
+            .url(translateEndpoint)
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 

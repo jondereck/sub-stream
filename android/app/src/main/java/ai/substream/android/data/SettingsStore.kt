@@ -14,6 +14,8 @@ private val Context.settingsDataStore by preferencesDataStore("substream_setting
 
 class SettingsStore(private val context: Context) {
     private object Keys {
+        val CaptureSource = stringPreferencesKey("capture_source")
+        val AutoMicFallback = booleanPreferencesKey("auto_mic_fallback")
         val Engine = stringPreferencesKey("engine")
         val BackendUrl = stringPreferencesKey("backend_url")
         val MobileToken = stringPreferencesKey("mobile_token")
@@ -31,6 +33,8 @@ class SettingsStore(private val context: Context) {
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
         AppSettings(
+            captureSource = CaptureSource.fromWire(prefs[Keys.CaptureSource]),
+            autoMicFallback = prefs[Keys.AutoMicFallback] ?: true,
             engine = EngineMode.fromWire(prefs[Keys.Engine]),
             backendUrl = prefs[Keys.BackendUrl] ?: AppSettings().backendUrl,
             mobileToken = prefs[Keys.MobileToken] ?: "",
@@ -49,6 +53,8 @@ class SettingsStore(private val context: Context) {
 
     suspend fun save(settings: AppSettings) {
         context.settingsDataStore.edit { prefs ->
+            prefs[Keys.CaptureSource] = settings.captureSource.wireValue
+            prefs[Keys.AutoMicFallback] = settings.autoMicFallback
             prefs[Keys.Engine] = settings.engine.wireValue
             prefs[Keys.BackendUrl] = settings.backendUrl.trim()
             prefs[Keys.MobileToken] = settings.mobileToken.trim()
