@@ -25,3 +25,8 @@ extension.crx
 extension.pem
 *.crx
 *.pem
+
+# Android CMake / native build cache
+**/.cxx/
+android/app/.cxx/
+
