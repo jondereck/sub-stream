@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Sub Stream — Imported Subtitle Sync
 // @namespace    jondereck.sub-stream
-// @version      2.9.0
+// @version      2.9.1
 // @description  Unified HTML5 video takeover player for YouTube & streaming sites: 3-tier video/subtitle downloader (Direct MP4, HLS .m3u8, YouTube evdfrance/Cobalt, .srt export), fixed mobile scrubbing, pinch/UI zoom, non-YouTube Watch History + GitHub Gist sync, Statistics, priority F & Spacebar shortcuts.
 // @author       Jon
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23071412%22%2F%3E%3Cpath%20d%3D%22M23%2018v28l24-14z%22%20fill%3D%22%2335df86%22%2F%3E%3Crect%20x%3D%2216%22%20y%3D%2250%22%20width%3D%2232%22%20height%3D%224%22%20rx%3D%222%22%20fill%3D%22%237ce8ff%22%2F%3E%3C%2Fsvg%3E
@@ -35,7 +35,7 @@
   // =========================================================================
   // Constants & Configuration
   // =========================================================================
-  const VERSION = '2.9.0';
+  const VERSION = '2.9.1';
   const SUBTITLE_CAT_BASE = 'https://www.subtitlecat.com';
   const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
   const OPENSUBS_V3_BASE = 'https://opensubtitles-v3.strem.io';
@@ -5584,6 +5584,8 @@
       if (shell && shell.classList.contains('force-landscape')) return false;
       if (shell && shell.classList.contains('force-portrait')) return true;
       if (this.screenOrientation === 'portrait') return true;
+      // On PC/desktop, avoid flashing portrait layout on narrow/tiled windows entering fullscreen.
+      if (!isTouchMobileDevice()) return false;
       // Width / aspect driven: narrow or taller-than-wide player => portrait layout.
       const w = shell ? shell.clientWidth : 0;
       const h = shell ? shell.clientHeight : 0;
@@ -5604,9 +5606,11 @@
       const shell = this.ui && this.ui.shell;
       if (!shell) return;
       const next = SCREEN_ORIENTATIONS.has(mode) ? mode : 'landscape';
+      const isMobile = isTouchMobileDevice();
       const portraitVp = this.isPortraitViewport();
-      shell.classList.toggle('force-landscape', next === 'landscape' && portraitVp);
-      shell.classList.toggle('force-portrait', next === 'portrait' && !portraitVp);
+      // Only force 90deg CSS rotation on mobile touch devices (prevents PC portrait flicker on fullscreen).
+      shell.classList.toggle('force-landscape', isMobile && next === 'landscape' && portraitVp);
+      shell.classList.toggle('force-portrait', isMobile && next === 'portrait' && !portraitVp);
       shell.classList.toggle('portrait-ui', this.isPortraitUi());
       if (this.ui && this.ui.stOrientButtons) {
         for (const btn of this.ui.stOrientButtons) btn.classList.toggle('active', btn.dataset.orient === next);
@@ -5626,19 +5630,21 @@
         if (!options.silent) this.showToast('Orient: Auto');
         return true;
       }
-      try {
-        if (window.screen && window.screen.orientation && typeof window.screen.orientation.lock === 'function') {
-          const p = window.screen.orientation.lock(next);
-          if (p && typeof p.then === 'function') {
-            p.then(() => {
-              // Real lock succeeded — viewport should match; clear CSS force.
-              this.applyOrientationLayout(next);
-            }).catch(() => {
-              // Keep CSS forced layout; no scary toast.
-            });
+      if (isTouchMobileDevice()) {
+        try {
+          if (window.screen && window.screen.orientation && typeof window.screen.orientation.lock === 'function') {
+            const p = window.screen.orientation.lock(next);
+            if (p && typeof p.then === 'function') {
+              p.then(() => {
+                // Real lock succeeded — viewport should match; clear CSS force.
+                this.applyOrientationLayout(next);
+              }).catch(() => {
+                // Keep CSS forced layout; no scary toast.
+              });
+            }
           }
-        }
-      } catch (_) { /* ignore — CSS fallback already applied */ }
+        } catch (_) { /* ignore — CSS fallback already applied */ }
+      }
       if (!options.silent) {
         this.showToast(next === 'portrait' ? 'Portrait' : 'Landscape');
       }
@@ -6738,10 +6744,11 @@
 
       // Apply orientation classes before mounting to DOM to prevent a brief portrait flicker on fullscreen enter
       const initOrient = SCREEN_ORIENTATIONS.has(this.screenOrientation) ? this.screenOrientation : 'landscape';
+      const initIsMobile = isTouchMobileDevice();
       const initPortraitVp = this.isPortraitViewport();
-      shell.classList.toggle('force-landscape', initOrient === 'landscape' && initPortraitVp);
-      shell.classList.toggle('force-portrait', initOrient === 'portrait' && !initPortraitVp);
-      shell.classList.toggle('portrait-ui', initOrient === 'portrait' || (initOrient === 'auto' && initPortraitVp));
+      shell.classList.toggle('force-landscape', initIsMobile && initOrient === 'landscape' && initPortraitVp);
+      shell.classList.toggle('force-portrait', initIsMobile && initOrient === 'portrait' && !initPortraitVp);
+      shell.classList.toggle('portrait-ui', initIsMobile ? (initOrient === 'portrait' || (initOrient === 'auto' && initPortraitVp)) : (initOrient === 'portrait'));
 
       shadow.appendChild(styleEl);
       shadow.appendChild(shell);
@@ -9128,9 +9135,28 @@
           return;
         }
         if (isEditableEventTarget(e)) return;
-        if (e.ctrlKey || e.metaKey || e.altKey) return;
         const k = String(e.key || '');
         const kl = k.toLowerCase();
+        // Ctrl+L toggles control Lock / Unlock (override browser address-bar focus while player is active).
+        if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && kl === 'l') {
+          claimKey(e);
+          if (e.repeat) return;
+          if (this.locked) {
+            this.locked = false;
+            this.showHud(true);
+            this.renderUi();
+            this.showToast('Unlocked');
+          } else {
+            this.locked = true;
+            this.ccOpen = false;
+            this.showHud(true);
+            this.renderUi();
+            this.showToast('Locked');
+            setTimeout(() => { if (this.active && this.locked) this.showHud(false); }, 1800);
+          }
+          return;
+        }
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
         const isSpace = k === ' ' || e.code === 'Space';
         const isToggleKey = isSpace || k === 'Escape' || kl === 'k' || kl === 'm' || kl === 'q' || kl === 'c' || kl === 'd' || kl === 'i' || kl === 'h' || kl === 'g' || kl === 's' || kl === 'r' || kl === 'b' || kl === 'z';
         if (e.repeat && isToggleKey) {
